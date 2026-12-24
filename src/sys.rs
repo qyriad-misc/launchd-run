@@ -65,26 +65,30 @@ pub fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
 
 /// Waits until any of `read` can be read from (or has hung up), any of `write` can be
 /// written to, or the timeout passes. The results say which, in order.
-/// Negative descriptors are skipped.
+/// `None` is never ready.
 ///
 /// This is select(2) rather than poll(2) because on macOS, poll reports `POLLNVAL` for
 /// `/dev/tty`, which may well be our stdin.
-pub fn wait_ready(read: &[RawFd], write: &[RawFd], timeout: Option<Duration>) -> io::Result<(Vec<bool>, Vec<bool>)> {
-	let highest = read.iter().chain(write).copied().max().unwrap_or(-1);
+pub fn wait_ready<const R: usize, const W: usize>(
+	read: [Option<RawFd>; R],
+	write: [Option<RawFd>; W],
+	timeout: Option<Duration>,
+) -> io::Result<([bool; R], [bool; W])> {
+	let highest = read.iter().chain(&write).flatten().copied().max().unwrap_or(-1);
 	if !fits_select(highest) {
 		return Err(io::Error::other("too many file descriptors are open"));
 	}
 
-	let set_of = |descriptors: &[RawFd]| unsafe {
+	let set_of = |descriptors: &[Option<RawFd>]| unsafe {
 		let mut set: libc::fd_set = mem::zeroed();
-		descriptors.iter().filter(|&&fd| fd >= 0).for_each(|&fd| libc::FD_SET(fd, &mut set));
+		descriptors.iter().flatten().for_each(|&fd| libc::FD_SET(fd, &mut set));
 		set
 	};
 
 	let (mut readable, mut writable);
 	loop {
 		// select overwrites all of these, so they're rebuilt for each attempt.
-		(readable, writable) = (set_of(read), set_of(write));
+		(readable, writable) = (set_of(&read), set_of(&write));
 		let mut limit = timeout.map(|timeout| libc::timeval {
 			// select rejects timeouts over 100,000,000 seconds. Waking early once a year
 			// is harmless.
@@ -100,10 +104,10 @@ pub fn wait_ready(read: &[RawFd], write: &[RawFd], timeout: Option<Duration>) ->
 		}
 	}
 
-	let which = |descriptors: &[RawFd], set: &libc::fd_set| {
-		descriptors.iter().map(|&fd| fd >= 0 && unsafe { libc::FD_ISSET(fd, set) }).collect()
+	let is_set = |descriptor: Option<RawFd>, set: &libc::fd_set| {
+		descriptor.is_some_and(|fd| unsafe { libc::FD_ISSET(fd, set) })
 	};
-	Ok((which(read, &readable), which(write, &writable)))
+	Ok((read.map(|fd| is_set(fd, &readable)), write.map(|fd| is_set(fd, &writable))))
 }
 
 /// Whether `wait_ready` can watch this descriptor, which select's fixed-size sets limit.

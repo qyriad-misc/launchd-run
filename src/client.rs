@@ -216,9 +216,10 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 /// Waits for the supervisor to say how starting went, or for a signal to cancel it.
 fn signal_before_report(signals: &Signals, supervisor: &UnixStream) -> io::Result<Option<c_int>> {
 	loop {
-		let (readable, _) = sys::wait_ready(&[supervisor.as_raw_fd(), signals.descriptor()], &[], None)?;
+		let watched = [Some(supervisor.as_raw_fd()), Some(signals.descriptor())];
+		let ([reported, _], []) = sys::wait_ready(watched, [], None)?;
 		// A report that's already in wins: the command has started, or never will.
-		if readable[0] {
+		if reported {
 			return Ok(None);
 		}
 		// A new window size cancels nothing, and gets picked up later.
@@ -246,9 +247,10 @@ fn cancel(service: &str, signal: c_int) -> ExitCode {
 /// Passes our signals on to the supervisor until it has something to say.
 fn forward_signals_until_readable(signals: &Signals, supervisor: &UnixStream, supervisor_pid: i32) -> io::Result<()> {
 	loop {
-		let (readable, _) = sys::wait_ready(&[supervisor.as_raw_fd(), signals.descriptor()], &[], None)?;
+		let watched = [Some(supervisor.as_raw_fd()), Some(signals.descriptor())];
+		let ([reported, _], []) = sys::wait_ready(watched, [], None)?;
 		signals.drain().into_iter().for_each(|signal| sys::send_signal(supervisor_pid, signal));
-		if readable[0] {
+		if reported {
 			return Ok(());
 		}
 	}
@@ -566,13 +568,13 @@ impl Rendezvous {
 			if remaining.is_zero() {
 				return Err(io::ErrorKind::TimedOut.into());
 			}
-			let watched = [self.listener.as_raw_fd(), signals.descriptor()];
-			let (readable, _) = sys::wait_ready(&watched, &[], Some(remaining))?;
+			let watched = [Some(self.listener.as_raw_fd()), Some(signals.descriptor())];
+			let ([connecting, _], []) = sys::wait_ready(watched, [], Some(remaining))?;
 
 			if let Some(&signal) = signals.drain().iter().find(|&&signal| signal != SIGWINCH) {
 				return Ok(Accepted::Signal(signal));
 			}
-			if readable[0] {
+			if connecting {
 				let (socket, _) = self.listener.accept()?;
 				// We're about to send it our environment.
 				if sys::peer_uid(&socket)? != sys::effective_uid() {

@@ -138,22 +138,20 @@ impl Terminal {
 
 			let master = self.master.as_raw_fd();
 			let read = [
-				if exited { -1 } else { supervisor.as_raw_fd() },
-				signals.descriptor(),
-				if master_open && outgoing.is_empty() { master } else { -1 },
-				match &source {
-					Some(source) if !exited && input.pending.is_empty() => source.as_raw_fd(),
-					_ => -1,
-				},
+				(!exited).then(|| supervisor.as_raw_fd()),
+				Some(signals.descriptor()),
+				(master_open && outgoing.is_empty()).then_some(master),
+				source.as_ref().filter(|_| !exited && input.pending.is_empty()).map(AsRawFd::as_raw_fd),
 			];
 			let write = [
-				if master_open && !input.pending.is_empty() { master } else { -1 },
-				if outgoing.is_empty() { -1 } else { output.as_raw_fd() },
+				(master_open && !input.pending.is_empty()).then_some(master),
+				(!outgoing.is_empty()).then(|| output.as_raw_fd()),
 			];
 			let timeout = give_up
 				.filter(|_| !outgoing.is_empty())
 				.map(|(at, _)| at.saturating_duration_since(Instant::now()));
-			let (readable, writable) = sys::wait_ready(&read, &write, timeout)?;
+			let ([reported, _, command_wrote, have_input], [command_takes_input, we_can_write]) =
+				sys::wait_ready(read, write, timeout)?;
 
 			for signal in signals.drain() {
 				if signal == SIGWINCH {
@@ -168,10 +166,10 @@ impl Terminal {
 				}
 			}
 
-			if readable[2] {
+			if command_wrote {
 				master_open = self.read_output(&mut buffer, &mut outgoing)?;
 			}
-			if writable[1] {
+			if we_can_write {
 				// No more than a pipe promises room for, so that this can't block.
 				let piece = outgoing.len().min(libc::PIPE_BUF);
 				match output.write(&outgoing[..piece]) {
@@ -187,7 +185,7 @@ impl Terminal {
 			{
 				return Ok(Relayed::Abandoned(signal));
 			}
-			if writable[0] {
+			if command_takes_input {
 				match self.master.write(&input.pending) {
 					Ok(written) => drop(input.pending.drain(..written)),
 					Err(e) if is_transient(&e) => {},
@@ -195,7 +193,7 @@ impl Terminal {
 					Err(_) => input.pending.clear(),
 				}
 			}
-			if let Some(file) = source.as_mut().filter(|_| readable[3]) {
+			if let Some(file) = source.as_mut().filter(|_| have_input) {
 				match file.read(&mut buffer) {
 					Ok(read @ 1..) => {
 						// Only input that isn't being typed, and only while the
@@ -212,7 +210,7 @@ impl Terminal {
 					},
 				}
 			}
-			if readable[0] {
+			if reported {
 				exited = true;
 			}
 		}

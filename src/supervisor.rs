@@ -167,7 +167,7 @@ fn sleep_unless_stopped(delay: Duration, signals: &Signals) -> Result<bool, Stri
 		if remaining == Some(Duration::ZERO) {
 			return Ok(true);
 		}
-		sys::wait_ready(&[signals.descriptor()], &[], remaining).map_err(|e| format!("cannot sleep: {e}"))?;
+		sys::wait_ready([Some(signals.descriptor())], [], remaining).map_err(|e| format!("cannot sleep: {e}"))?;
 		// SIGHUP and the rest mean things to a running command, which there isn't yet.
 		if signals.drain().iter().any(|&signal| matches!(signal, SIGINT | SIGQUIT | SIGTERM)) {
 			return Ok(false);
@@ -272,7 +272,8 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 		}
 
 		let timeout = stop_by.filter(|_| !killed).map(|at| at.saturating_duration_since(Instant::now()));
-		sys::wait_ready(&[signals.descriptor()], &[], timeout).map_err(|e| format!("cannot wait for signals: {e}"))?;
+		sys::wait_ready([Some(signals.descriptor())], [], timeout)
+			.map_err(|e| format!("cannot wait for signals: {e}"))?;
 
 		for signal in signals.drain() {
 			// SIGCHLD is just the wakeup for `try_wait` above.
