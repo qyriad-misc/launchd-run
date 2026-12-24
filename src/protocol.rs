@@ -123,20 +123,24 @@ impl JobSpec {
 	}
 }
 
+/// What the supervisor says about starting the command.
 #[derive(Debug, Serialize, Deserialize)]
-pub enum Report {
-	/// The command will start after its delay. Nothing more is reported.
-	Scheduled,
-	/// Carries the supervisor's process ID, which the client sends signals on to.
-	Started(i32),
+pub enum StartReport {
+	/// The command will start after this delay. Nothing more is reported.
+	Scheduled { delay: Duration },
+	/// The command is running. Signals for it are sent to the supervisor.
+	Started { supervisor_pid: i32 },
 	/// The command never ran.
 	Failed(String),
-	/// The command has exited, and what it left behind has been dealt with.
-	Exited {
-		outcome: Outcome,
-		/// Why the unit couldn't be removed, if it was meant to be.
-		cleanup_error: Option<String>,
-	},
+}
+
+/// What it says once a command it reported as started has exited, and what that left
+/// behind has been dealt with.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FinishReport {
+	pub outcome: Outcome,
+	/// Why the unit couldn't be removed, if it was meant to be.
+	pub cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

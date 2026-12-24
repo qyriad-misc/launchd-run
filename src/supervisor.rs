@@ -17,10 +17,11 @@ use libc::{
 	SIGALRM, SIGCHLD, SIGCONT, SIGHUP, SIGINFO, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
 	c_int, pid_t,
 };
+use serde::Serialize;
 
 use crate::client::PLIST_NAME;
 use crate::launchd;
-use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
+use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, Stdio};
 use crate::sys::{self, Members, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
@@ -73,7 +74,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		if let Err(message) = check_working_directory(&spec).and_then(|()| resource_limits(&spec).map(drop)) {
 			return fail_to_start(client, service, &spec, message);
 		}
-		report(client.take().as_ref(), &Report::Scheduled);
+		report(client.take().as_ref(), &StartReport::Scheduled { delay });
 
 		if !sleep_unless_stopped(delay, &signals)? {
 			// If it's `launchctl bootout` stopping us, the job is already on its way out.
@@ -87,7 +88,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		Ok(child) => child,
 		Err(message) => return fail_to_start(client, service, &spec, message),
 	};
-	report(client.as_ref(), &Report::Started(process::id() as pid_t));
+	report(client.as_ref(), &StartReport::Started { supervisor_pid: process::id() as pid_t });
 
 	let outcome = wait(&child, &spec, &signals, started)?;
 	let status = outcome.status();
@@ -99,7 +100,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	if let Some(error) = &cleanup_error {
 		eprintln!("launchd-run: {error}");
 	}
-	report(client.as_ref(), &Report::Exited { outcome, cleanup_error });
+	report(client.as_ref(), &FinishReport { outcome, cleanup_error });
 
 	// If the unit stays loaded, how we exit is what `launchctl print` will show.
 	Ok(exit_like(status))
@@ -124,7 +125,7 @@ fn abandon(socket: &Path, service: &str) {
 }
 
 /// Tells the client, if there still is one.
-fn report(client: Option<&UnixStream>, report: &Report) {
+fn report(client: Option<&UnixStream>, report: &impl Serialize) {
 	if let Some(client) = client {
 		// It may well have left, which is fine.
 		let _ = protocol::send(client, report, &[]);
@@ -145,7 +146,7 @@ fn fail_to_start(
 			Ok(()) => message,
 			Err(e) => format!("{message}\nand its unit couldn't be removed: {e}"),
 		};
-		report(client.as_ref(), &Report::Failed(message));
+		report(client.as_ref(), &StartReport::Failed(message));
 		return Ok(ExitCode::FAILURE);
 	}
 

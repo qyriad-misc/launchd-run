@@ -15,12 +15,13 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use libc::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int};
+use serde::de::IgnoredAny;
 
 use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
 use crate::property::Properties;
-use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
+use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, Stdio};
 use crate::sys::{self, Signals};
 use crate::{supervisor, tty};
 
@@ -128,24 +129,23 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	if let Some(signal) = signal_before_report(&signals, &supervisor).map_err(lost)? {
 		return Ok(cancel(&service, signal));
 	}
-	let (report, _) = protocol::receive::<Report>(&supervisor).map_err(lost)?;
+	let (report, _) = protocol::receive::<StartReport>(&supervisor).map_err(lost)?;
 
 	let supervisor_pid = match report {
-		Report::Started(pid) => pid,
-		Report::Scheduled => {
+		StartReport::Started { supervisor_pid } => supervisor_pid,
+		StartReport::Scheduled { delay } => {
 			if !cli.quiet {
 				note!("Scheduled as unit: {unit} ({service})");
-				note!("Runs in: {:?}", spec.delay.unwrap_or_default());
+				note!("Runs in: {delay:?}");
 				note!("{logs}");
 			}
 			return Ok(ExitCode::SUCCESS);
 		},
-		Report::Failed(message) => {
+		StartReport::Failed(message) => {
 			wait_for_hangup(&supervisor);
 			launchd::wait_until_unloaded(&service);
 			return Err(message);
 		},
-		Report::Exited { .. } => return Err("the supervisor reported an exit before a start".to_string()),
 	};
 
 	if !cli.quiet {
@@ -184,10 +184,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		},
 		(_, None) => {},
 	}
-	let (outcome, cleanup_error) = match protocol::receive::<Report>(&supervisor).map_err(lost)? {
-		(Report::Exited { outcome, cleanup_error }, _) => (outcome, cleanup_error),
-		(report, _) => return Err(format!("unexpected report from the supervisor: {report:?}")),
-	};
+	let (FinishReport { outcome, cleanup_error }, _) = protocol::receive(&supervisor).map_err(lost)?;
 	wait_for_hangup(&supervisor);
 	if cleanup_error.is_none() && spec.removes_after(outcome.status()) {
 		launchd::wait_until_unloaded(&service);
@@ -260,7 +257,7 @@ fn forward_signals_until_readable(signals: &Signals, supervisor: &UnixStream, su
 /// Waits for the supervisor to exit, at which point launchd can unload the job.
 fn wait_for_hangup(supervisor: &UnixStream) {
 	// It has nothing more to say, so any result at all means it's gone.
-	let _ = protocol::receive::<Report>(supervisor);
+	let _ = protocol::receive::<IgnoredAny>(supervisor);
 }
 
 /// Exits the way a shell would report the command's fate.
