@@ -728,6 +728,86 @@ fn too_many_open_files_is_reported_and_leaves_nothing() {
 
 #[test]
 #[ignore = "talks to the real launchd"]
+fn properties_reach_the_command() {
+	let unit = Unit::new("props");
+
+	let output = unit.run(&[
+		"--pipe", "--quiet", "--nice", "7",
+		"-p", "Umask=027",
+		"-p", "SoftResourceLimits.NumberOfFiles=1234",
+		"-p", "EnvironmentVariables.FROM_PLIST=yes",
+		"-p", "ProcessType=Background",
+		"sh", "-c", "umask; ulimit -n; echo $FROM_PLIST; ps -o nice= -p $$ | tr -d ' '",
+	]);
+
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "0027\n1234\nyes\n7\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn properties_can_redirect_output() {
+	let unit = Unit::new("redirect");
+	fs::write(unit.home.join("in"), "from a file\n").unwrap();
+
+	let output = unit.run(&[
+		"--wait",
+		"-p", &format!("StandardInPath={}/in", unit.home.display()),
+		"-p", &format!("StandardOutPath={}/out", unit.home.display()),
+		"cat",
+	]);
+
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert!(stderr(&output).contains(&format!("Logs: {}/out", unit.home.display())), "{}", stderr(&output));
+	assert_eq!(fs::read_to_string(unit.home.join("out")).unwrap(), "from a file\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn exit_timeout_sets_how_long_stopping_takes() {
+	let unit = Unit::new("timeout");
+
+	assert!(unit.run(&["-p", "ExitTimeOut=1", "sh", "-c", r#"trap "" TERM; sleep 60 & echo $!; wait"#]).status.success());
+	wait_until("the command is up", || unit.log().ends_with('\n'));
+	let pid = unit.log().trim().to_string();
+
+	let asked = Instant::now();
+	launchctl(&["bootout", &unit.service()]);
+	wait_until("the command is gone", || !is_running(&pid));
+	// Well short of the 5s default.
+	assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn abandoned_process_groups_are_left_running() {
+	let unit = Unit::new("abandon");
+
+	let output = unit.run(&["--wait", "-p", "AbandonProcessGroup=true", "sh", "-c", "sleep 60 & echo $!"]);
+	assert!(output.status.success(), "{}", stderr(&output));
+
+	let pid = unit.log().trim().to_string();
+	assert!(is_running(&pid));
+	assert!(Command::new("/bin/kill").arg(&pid).status().unwrap().success());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn leftovers_are_killed_when_the_main_process_is_slow_to_stop() {
+	let unit = Unit::new("slowstop");
+
+	// The main process uses up most of the time there is to stop in.
+	let script = r#"trap "sleep 6; exit" TERM; (trap "" TERM; exec sleep 60) & echo $!; wait"#;
+	assert!(unit.run(&["-p", "ExitTimeOut=7", "sh", "-c", script]).status.success());
+	wait_until("the command is up", || unit.log().ends_with('\n'));
+	let pid = unit.log().trim().to_string();
+
+	launchctl(&["bootout", &unit.service()]);
+	wait_until("the whole unit is gone", || !is_running(&pid) && !unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
 fn failed_units_left_loaded_are_pointed_out() {
 	let unit = Unit::new("hint");
 
@@ -755,6 +835,79 @@ fn pty_reports_input_it_cannot_read() {
 
 #[test]
 #[ignore = "talks to the real launchd"]
+fn resource_limits_apply_to_the_command_alone() {
+	let unit = Unit::new("limits");
+
+	// launchd would quietly drop a hard limit below the soft one it gives jobs.
+	let output = unit.run(&[
+		"--pipe", "--quiet", "-p", "HardResourceLimits.NumberOfFiles=100", "sh", "-c", "ulimit -Sn; ulimit -Hn",
+	]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "100\n100\n");
+
+	// These would stop the supervisor from doing its job, if they applied to it.
+	let output = unit.run(&[
+		"--wait", "-p", "SoftResourceLimits.NumberOfProcesses=1", "-p", "SoftResourceLimits.NumberOfFiles=6", "true",
+	]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	wait_until("the unit unloads", || !unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn limits_that_cannot_be_set_are_reported() {
+	let unit = Unit::new("badlimits");
+
+	for (limit, message) in [
+		("HardResourceLimits.NumberOfProcesses=1000000", "only root can raise it"),
+		("SoftResourceLimits.NumberOfProcesses=1000000", "the hard limit is"),
+		// Less than a process already has, so the kernel refuses.
+		("SoftResourceLimits.ResidentSetSize=1000000", "while setting the resource limits"),
+	] {
+		let output = unit.run(&["--wait", "-p", limit, "true"]);
+		assert!(!output.status.success());
+		assert!(stderr(&output).contains(message), "{}", stderr(&output));
+		wait_until("nothing is left loaded", || !unit.is_loaded());
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn unusable_redirections_are_reported() {
+	let unit = Unit::new("badredirect");
+	let home = unit.home.display();
+
+	for (assignment, message) in [
+		(format!("StandardInPath={home}/missing"), "cannot read"),
+		(format!("StandardOutPath={home}/missing/out"), "cannot write"),
+		(format!("StandardErrorPath={home}"), "it's a directory"),
+	] {
+		let output = unit.run(&["-p", &assignment, "true"]);
+		assert!(!output.status.success());
+		assert!(stderr(&output).contains(message), "{}", stderr(&output));
+		assert!(!unit.is_loaded());
+	}
+	// Left to itself, launchd creates a missing input file.
+	assert!(!unit.home.join("missing").exists());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_keeps_a_terminal_type_given_as_a_property() {
+	let unit = Unit::new("ptyterm");
+
+	let output = unit
+		.command(&["--pty", "--quiet", "-p", "EnvironmentVariables.TERM=dumb", "sh", "-c", "echo $TERM"])
+		.env("TERM", "xterm")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+
+	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "dumb", "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
 fn units_killed_by_a_signal_show_it() {
 	let unit = Unit::new("bysignal");
 
@@ -770,11 +923,28 @@ fn commands_run_where_asked() {
 	let directory = unit.home.join("sub");
 	fs::create_dir(&directory).unwrap();
 
-	for options in [&["--same-dir"][..], &["--working-directory=."]] {
+	for options in [&["--same-dir"][..], &["--working-directory=."], &["-p", "WorkingDirectory=."]] {
 		let output = unit.command(options).args(["/bin/pwd", "-P"]).current_dir(&directory).output().unwrap();
 		assert!(output.status.success(), "{}", stderr(&output));
 		wait_until("the unit unloads", || !unit.is_loaded());
 		assert_eq!(unit.log(), format!("{}\n", directory.display()), "{options:?}");
 		fs::remove_file(unit.log_path()).unwrap();
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn options_that_contradict_each_other_are_refused() {
+	let unit = Unit::new("contradict");
+
+	for (arguments, message) in [
+		(&["--same-dir", "-p", "WorkingDirectory=/", "true"][..], "given twice"),
+		(&["--pipe", "-p", "StandardOutPath=/dev/null", "true"], "can't be used with --pipe or --pty"),
+		(&["--pty", "-p", "StandardInPath=/dev/null", "true"], "can't be used with --pipe or --pty"),
+	] {
+		let output = unit.run(arguments);
+		assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+		assert!(stderr(&output).contains(message), "{}", stderr(&output));
+		assert!(!unit.is_loaded());
 	}
 }

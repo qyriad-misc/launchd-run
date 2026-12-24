@@ -186,6 +186,25 @@ impl Drop for RawMode {
 	}
 }
 
+/// Our own limit on a resource, which a command inherits.
+pub fn resource_limit(resource: c_int) -> io::Result<libc::rlimit> {
+	let mut limit: libc::rlimit = unsafe { mem::zeroed() };
+	check(unsafe { libc::getrlimit(resource, &mut limit) })?;
+	Ok(limit)
+}
+
+/// Has the command start with these resource limits.
+pub fn limit_resources(command: &mut Command, limits: Vec<(c_int, libc::rlimit)>) {
+	unsafe {
+		command.pre_exec(move || {
+			for (resource, limit) in &limits {
+				check(libc::setrlimit(*resource, limit))?;
+			}
+			Ok(())
+		});
+	}
+}
+
 /// Has the command start a new session, with its stdin as the controlling terminal.
 pub fn start_session_on_stdin(command: &mut Command) {
 	unsafe {

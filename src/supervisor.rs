@@ -88,10 +88,44 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	Ok(exit_like(status))
 }
 
+/// What to hand setrlimit(2) for each limit asked for, given the ones we have, which the
+/// command would otherwise inherit.
+fn resource_limits(spec: &JobSpec) -> Result<Vec<(c_int, libc::rlimit)>, String> {
+	let root = sys::effective_uid() == 0;
+	spec.limits
+		.iter()
+		.map(|(&resource, &limit)| {
+			let name = resource.name();
+			let now = sys::resource_limit(resource.rlimit()).map_err(|e| format!("cannot read the {name} limit: {e}"))?;
+			let hard = limit.hard.unwrap_or(now.rlim_max);
+			if hard > now.rlim_max && !root {
+				let most = now.rlim_max;
+				return Err(format!("cannot set HardResourceLimits.{name}={hard}: only root can raise it above {most}"));
+			}
+			// A hard limit given alone brings the soft one down with it, if need be.
+			let soft = limit.soft.unwrap_or_else(|| now.rlim_cur.min(hard));
+			if soft > hard {
+				return Err(format!("cannot set SoftResourceLimits.{name}={soft}: the hard limit is {hard}"));
+			}
+			Ok((resource.rlimit(), libc::rlimit { rlim_cur: soft, rlim_max: hard }))
+		})
+		.collect()
+}
+
+fn cannot_run(spec: &JobSpec, error: &io::Error) -> String {
+	let mut message = format!("cannot run {}: {error}", spec.program.display());
+	if error.kind() == io::ErrorKind::NotFound && spec.program.exists() {
+		message.push_str(" (is the interpreter on its #! line there?)");
+	}
+	if !spec.limits.is_empty() && matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
+		message.push_str(" (while setting the resource limits given with -p)");
+	}
+	message
+}
+
 /// Takes the client's descriptors by value, so that our copies are closed once the command
 /// has them. Holding on to them would keep the far end of a pipeline from seeing EOF.
 fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
-	let program = spec.program.display();
 	let directory = spec.working_directory.display();
 
 	// Checked separately, because exec errors don't say which of the two was the problem.
@@ -107,6 +141,7 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 		.args(&spec.arguments)
 		.envs(spec.environment.iter().map(|(name, value)| (name, value)))
 		.current_dir(&spec.working_directory);
+	sys::limit_resources(&mut command, resource_limits(spec)?);
 
 	let wrong_count = |received: Vec<OwnedFd>| format!("received {} descriptors", received.len());
 	match spec.stdio {
@@ -123,14 +158,7 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 		},
 	}
 
-	command.spawn().map_err(|e| {
-		// It was there when the client looked, so what's missing is something it needs.
-		let hint = match e.kind() == io::ErrorKind::NotFound && spec.program.exists() {
-			true => " (is the interpreter on its #! line there?)",
-			false => "",
-		};
-		format!("cannot run {program}: {e}{hint}")
-	})
+	command.spawn().map_err(|e| cannot_run(spec, &e))
 }
 
 /// Waits for the command to exit, passing our signals on, then cleans up after it.

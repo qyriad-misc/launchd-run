@@ -39,6 +39,14 @@ pub struct Cli {
 	#[arg(short = 'E', long = "setenv", value_name = "NAME[=VALUE]")]
 	pub setenv: Vec<OsString>,
 
+	/// Set a launchd.plist(5) key, such as ProcessType=Background or SoftResourceLimits.NumberOfFiles=4096
+	#[arg(short = 'p', long = "property", value_name = "KEY=VALUE")]
+	pub property: Vec<String>,
+
+	/// Scheduling priority, from -20 (highest) to 20
+	#[arg(long, value_name = "NICE", allow_negative_numbers = true)]
+	pub nice: Option<i32>,
+
 	/// Run in the current directory
 	#[arg(short = 'd', long, conflicts_with = "working_directory")]
 	pub same_dir: bool,

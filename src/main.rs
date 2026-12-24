@@ -14,6 +14,7 @@ mod cli;
 mod client;
 mod launchd;
 mod plist;
+mod property;
 mod protocol;
 mod supervisor;
 mod sys;

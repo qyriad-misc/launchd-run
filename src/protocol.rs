@@ -3,6 +3,7 @@
 //! Each message is a little-endian u32 length followed by that much JSON.
 //! File descriptors, if any, ride along with the length.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{OwnedFd, RawFd};
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use libc::c_int;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,8 @@ pub struct JobSpec {
 	/// Added on top of the environment launchd gave the job.
 	pub environment: Vec<(OsString, OsString)>,
 	pub working_directory: PathBuf,
+	/// Applied to the command alone, so that they can't hamper the supervisor.
+	pub limits: BTreeMap<Resource, Limit>,
 	pub remove_on_success: bool,
 	pub remove_on_failure: bool,
 	/// How long after SIGTERM to wait before SIGKILL.
@@ -36,6 +40,64 @@ pub struct JobSpec {
 	/// Leave other processes running when the main one exits.
 	pub abandon_process_group: bool,
 	pub stdio: Stdio,
+}
+
+/// A resource launchd.plist(5) can limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Resource {
+	Cpu,
+	Core,
+	Data,
+	FileSize,
+	MemoryLock,
+	NumberOfFiles,
+	NumberOfProcesses,
+	ResidentSetSize,
+	Stack,
+}
+
+impl Resource {
+	pub const ALL: [Self; 9] = [
+		Self::Cpu, Self::Core, Self::Data, Self::FileSize, Self::MemoryLock,
+		Self::NumberOfFiles, Self::NumberOfProcesses, Self::ResidentSetSize, Self::Stack,
+	];
+
+	/// The name launchd.plist(5) gives it.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Cpu => "CPU",
+			Self::Core => "Core",
+			Self::Data => "Data",
+			Self::FileSize => "FileSize",
+			Self::MemoryLock => "MemoryLock",
+			Self::NumberOfFiles => "NumberOfFiles",
+			Self::NumberOfProcesses => "NumberOfProcesses",
+			Self::ResidentSetSize => "ResidentSetSize",
+			Self::Stack => "Stack",
+		}
+	}
+
+	/// What setrlimit(2) calls it.
+	pub fn rlimit(self) -> c_int {
+		match self {
+			Self::Cpu => libc::RLIMIT_CPU,
+			Self::Core => libc::RLIMIT_CORE,
+			Self::Data => libc::RLIMIT_DATA,
+			Self::FileSize => libc::RLIMIT_FSIZE,
+			Self::MemoryLock => libc::RLIMIT_MEMLOCK,
+			Self::NumberOfFiles => libc::RLIMIT_NOFILE,
+			Self::NumberOfProcesses => libc::RLIMIT_NPROC,
+			Self::ResidentSetSize => libc::RLIMIT_RSS,
+			Self::Stack => libc::RLIMIT_STACK,
+		}
+	}
+}
+
+/// The limits asked for on one resource. What isn't given is left alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+	pub soft: Option<u64>,
+	pub hard: Option<u64>,
 }
 
 /// Where the command's stdin, stdout and stderr go.

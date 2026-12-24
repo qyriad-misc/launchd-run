@@ -19,6 +19,7 @@ use libc::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH
 use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
+use crate::property::Properties;
 use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
 use crate::sys::{self, Signals};
 use crate::{supervisor, tty};
@@ -32,7 +33,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The supervisor has to get its SIGKILLs in before launchd kills the supervisor itself.
-const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
+pub const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The size of `sockaddr_un.sun_path` on Darwin, including the terminating NUL.
 const SOCKET_PATH_LIMIT: usize = 104;
@@ -49,7 +50,9 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		return Err(format!("unit {unit} already exists; remove it with: launchctl bootout {service}"));
 	}
 
-	let spec = job_spec(&cli, domain)?;
+	let properties = properties(&cli)?;
+	let spec = job_spec(&cli, domain, &properties)?;
+	check_redirections(&properties)?;
 	// Until the command starts, a signal cancels it. After that, if we're attached to it
 	// we're part of its pipeline, and what's sent to us is passed on.
 	let mut caught = vec![SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2];
@@ -70,11 +73,23 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		None if spec.stdio == Stdio::Client => vec![0, 1, 2],
 		None => Vec::new(),
 	};
-	let log = log_path(domain, &unit)?;
+	let log = match properties.job.get("StandardOutPath") {
+		Some(Value::String(path)) => PathBuf::from(path),
+		_ => log_path(domain, &unit)?,
+	};
+	// Where the job's stderr goes, and so whatever the supervisor has to complain about.
+	let error_log = match properties.job.get("StandardErrorPath") {
+		Some(Value::String(path)) => PathBuf::from(path),
+		_ => log.clone(),
+	};
+	let logs = match error_log == log {
+		true => format!("Logs: {}", log.display()),
+		false => format!("Logs: {} (stderr: {})", log.display(), error_log.display()),
+	};
 
 	let rendezvous = Rendezvous::create()?;
 	let plist_path = rendezvous.directory.0.join("job.plist");
-	let plist = job_plist(domain, &unit, &log, &rendezvous.socket_path, &spec)?;
+	let plist = job_plist(domain, &unit, &log, &rendezvous.socket_path, &spec, &properties)?;
 	// launchd refuses a plist others can write, which the umask might otherwise allow.
 	OpenOptions::new()
 		.write(true)
@@ -91,8 +106,8 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		if let Err(e) = launchd::bootout(&service) {
 			message += &format!("\nand it couldn't be unloaded: {e}");
 		}
-		if fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
-			message += &format!("\nsee {}", log.display());
+		if fs::metadata(&error_log).is_ok_and(|log| log.len() > 0) {
+			message += &format!("\nsee {}", error_log.display());
 		}
 		message
 	})?;
@@ -107,7 +122,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		},
 	};
 
-	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", log.display());
+	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", error_log.display());
 	protocol::send(&supervisor, &spec, &descriptors).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
 	// The terminal can only report EOF once we're not holding the command's end open.
 	drop(its_end);
@@ -126,7 +141,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	if !cli.quiet {
 		note!("Running as unit: {unit} ({service})");
 		if spec.stdio == Stdio::Job {
-			note!("Logs: {}", log.display());
+			note!("{logs}");
 		}
 	}
 
@@ -246,12 +261,25 @@ fn validate_unit_name(unit: &str) -> Result<&str, String> {
 	Ok(unit)
 }
 
+/// `-p`, along with the options that are shorthand for it.
+fn properties(cli: &Cli) -> Result<Properties, String> {
+	let mut assignments = cli.property.clone();
+	assignments.extend(cli.nice.map(|nice| format!("Nice={nice}")));
+	Properties::parse(&assignments, &current_directory()?)
+}
+
 fn current_directory() -> Result<PathBuf, String> {
 	env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))
 }
 
-fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
-	let working_directory = if cli.same_dir {
+fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpec, String> {
+	if properties.working_directory.is_some() && (cli.same_dir || cli.working_directory.is_some()) {
+		return Err("the working directory is given twice".to_string());
+	}
+
+	let working_directory = if let Some(directory) = &properties.working_directory {
+		directory.clone()
+	} else if cli.same_dir {
 		current_directory()?
 	} else if let Some(directory) = &cli.working_directory {
 		current_directory()?.join(directory)
@@ -270,8 +298,19 @@ fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
 		(false, false) => Stdio::Job,
 	};
 
+	if stdio != Stdio::Job {
+		let redirected = ["StandardInPath", "StandardOutPath", "StandardErrorPath"];
+		if let Some(key) = redirected.iter().find(|&&key| properties.job.contains_key(key)) {
+			return Err(format!("{key} can't be used with --pipe or --pty, which connect the command to you"));
+		}
+	}
+
+	// Later ones win, so -E overrides -p EnvironmentVariables.
 	let mut environment: Vec<(OsString, OsString)> =
-		cli.setenv.iter().map(|s| environment_assignment(s)).collect::<Result<_, _>>()?;
+		properties.environment.iter().map(|(name, value)| (name.into(), value.into())).collect();
+	for assignment in &cli.setenv {
+		environment.push(environment_assignment(assignment)?);
+	}
 	// The terminal type is a property of the terminal we're handing over.
 	if stdio == Stdio::Terminal && !environment.iter().any(|(name, _)| name == "TERM") {
 		environment.extend(env::var_os("TERM").map(|term| (OsString::from("TERM"), term)));
@@ -287,12 +326,39 @@ fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
 		arguments: arguments.to_vec(),
 		environment,
 		working_directory,
+		limits: properties.limits.clone(),
 		remove_on_success: !cli.remain_after_exit,
 		remove_on_failure: cli.collect,
-		stop_timeout: DEFAULT_STOP_TIMEOUT,
-		abandon_process_group: false,
+		stop_timeout: properties.exit_timeout.map_or(DEFAULT_STOP_TIMEOUT, |seconds| Duration::from_secs(seconds.into())),
+		abandon_process_group: properties.abandon_process_group,
 		stdio,
 	})
+}
+
+/// launchd says nothing about a file it can't open for a job: the command gets no input,
+/// or the job never starts.
+fn check_redirections(properties: &Properties) -> Result<(), String> {
+	let redirections = [
+		("StandardInPath", libc::R_OK, "read"),
+		("StandardOutPath", libc::W_OK, "write"),
+		("StandardErrorPath", libc::W_OK, "write"),
+	];
+	for (key, access, verb) in redirections {
+		let Some(Value::String(path)) = properties.job.get(key) else {
+			continue;
+		};
+		let path = Path::new(path);
+		// An output file that isn't there yet gets created.
+		let needed = match path.parent() {
+			Some(parent) if access == libc::W_OK && !path.exists() => (parent, libc::W_OK | libc::X_OK),
+			_ => (path, access),
+		};
+		if path.is_dir() {
+			return Err(format!("-p {key}: cannot {verb} {}: it's a directory", path.display()));
+		}
+		sys::check_access(needed.0, needed.1).map_err(|e| format!("-p {key}: cannot {verb} {}: {e}", path.display()))?;
+	}
+	Ok(())
 }
 
 /// Finds the command the way the shell would, here rather than in the job, whose `PATH`
@@ -355,7 +421,14 @@ fn log_path(domain: Domain, unit: &str) -> Result<PathBuf, String> {
 	Ok(directory.join(format!("{unit}.log")))
 }
 
-fn job_plist(domain: Domain, unit: &str, log: &Path, socket: &Path, spec: &JobSpec) -> Result<String, String> {
+fn job_plist(
+	domain: Domain,
+	unit: &str,
+	log: &Path,
+	socket: &Path,
+	spec: &JobSpec,
+	properties: &Properties,
+) -> Result<String, String> {
 	let text = |path: &Path| match path.to_str() {
 		Some(path) if plist::is_representable(path) => Ok(Value::from(path)),
 		_ => Err(format!("launchd can't be given this path, as it isn't plain UTF-8: {}", path.display())),
@@ -384,6 +457,8 @@ fn job_plist(domain: Domain, unit: &str, log: &Path, socket: &Path, spec: &JobSp
 	if let Some(session_type) = domain.session_type() {
 		job.insert("LimitLoadToSessionType".to_string(), session_type.into());
 	}
+	// Last, so they can override where the output goes.
+	job.extend(properties.job.clone());
 
 	Ok(plist::document(&job))
 }
