@@ -115,17 +115,16 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	drop(rendezvous);
 	let supervisor = match accepted {
 		Accepted::Supervisor(supervisor) => supervisor,
-		Accepted::Signal(signal) => {
-			launchd::bootout(&service)?;
-			sys::die_by_signal(signal);
-			return Ok(ExitCode::from(128 + signal as u8));
-		},
+		Accepted::Signal(signal) => return Ok(cancel(&service, signal)),
 	};
 
 	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", error_log.display());
 	protocol::send(&supervisor, &spec, &descriptors).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
 	// The terminal can only report EOF once we're not holding the command's end open.
 	drop(its_end);
+	if let Some(signal) = signal_before_report(&signals, &supervisor).map_err(lost)? {
+		return Ok(cancel(&service, signal));
+	}
 	let (report, _) = protocol::receive::<Report>(&supervisor).map_err(lost)?;
 
 	let supervisor_pid = match report {
@@ -212,6 +211,36 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		}
 	}
 	Ok(exit_code(&outcome))
+}
+
+/// Waits for the supervisor to say how starting went, or for a signal to cancel it.
+fn signal_before_report(signals: &Signals, supervisor: &UnixStream) -> io::Result<Option<c_int>> {
+	loop {
+		let (readable, _) = sys::wait_ready(&[supervisor.as_raw_fd(), signals.descriptor()], &[], None)?;
+		// A report that's already in wins: the command has started, or never will.
+		if readable[0] {
+			return Ok(None);
+		}
+		// A new window size cancels nothing, and gets picked up later.
+		if let Some(signal) = signals.drain().into_iter().find(|&signal| signal != SIGWINCH) {
+			return Ok(Some(signal));
+		}
+	}
+}
+
+/// Gives up on a command that hasn't been reported started: unloads its unit, so that it
+/// doesn't run, and dies of the signal that asked for that.
+fn cancel(service: &str, signal: c_int) -> ExitCode {
+	if let Err(e) = launchd::bootout(service) {
+		// The supervisor unloads its unit too if it sees us leave, and may have won.
+		launchd::wait_until_unloaded(service);
+		if !matches!(launchd::is_loaded(service), Ok(false)) {
+			note!("launchd-run: {e}");
+			note!("Remove the unit with: launchctl bootout {service}");
+		}
+	}
+	sys::die_by_signal(signal);
+	ExitCode::from(128 + signal as u8)
 }
 
 /// Passes our signals on to the supervisor until it has something to say.

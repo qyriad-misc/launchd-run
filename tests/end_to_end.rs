@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -347,6 +347,45 @@ fn interrupting_wait_leaves_no_temporary_files() {
 	assert_eq!(entries(), 0);
 	// Only the waiting was interrupted.
 	assert!(unit.is_loaded());
+	fs::remove_dir(&temporary).unwrap();
+}
+
+/// The test stands in for the supervisor, and never reports a start, to hold the client
+/// where a signal still has to cancel.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_signal_cancels_until_the_command_is_reported_started() {
+	let unit = Unit::new("unstarted");
+	// Short enough for a socket path, or we'd fall back to /tmp and not find it.
+	let temporary = PathBuf::from(format!("/tmp/lr-fake.{}", std::process::id()));
+	fs::create_dir_all(&temporary).unwrap();
+	// launchd never starts a job whose output it can't open, as it can't a socket, so no
+	// real supervisor gets in ahead of us.
+	let unopenable = temporary.join("unopenable");
+	drop(UnixListener::bind(&unopenable).unwrap());
+	let redirect = format!("StandardOutPath={}", unopenable.display());
+
+	let mut client = unit.command(&["-p", &redirect, "sleep", "60"]).env("TMPDIR", &temporary).spawn().unwrap();
+	let deadline = Instant::now() + Duration::from_secs(20);
+	let mut supervisor = loop {
+		let mut entries = fs::read_dir(&temporary).unwrap().flatten().map(|entry| entry.path());
+		let socket = entries.find(|path| path.is_dir()).map(|directory| directory.join("s"));
+		if let Some(Ok(supervisor)) = socket.map(UnixStream::connect) {
+			break supervisor;
+		}
+		assert!(Instant::now() < deadline, "timed out waiting for the client's socket");
+		sleep(Duration::from_millis(1));
+	};
+	supervisor.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+	// Once the whole job is here, all that's left for the client is to wait for a report.
+	let mut length = [0; 4];
+	supervisor.read_exact(&mut length).unwrap();
+	supervisor.read_exact(&mut vec![0; u32::from_le_bytes(length) as usize]).unwrap();
+	signal(&client, "-INT");
+
+	assert_eq!(wait_for_exit(&mut client).signal(), Some(2));
+	wait_until("nothing is loaded", || !unit.is_loaded());
+	fs::remove_file(&unopenable).unwrap();
 	fs::remove_dir(&temporary).unwrap();
 }
 
