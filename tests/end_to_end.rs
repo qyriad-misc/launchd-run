@@ -389,6 +389,59 @@ fn a_signal_cancels_until_the_command_is_reported_started() {
 	fs::remove_dir(&temporary).unwrap();
 }
 
+/// Loads a supervisor as launchd-run would, with the test standing in for a launchd-run
+/// that's killed outright: before the supervisor connects, or just after.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
+	for (tag, connects) in [("orphan", false), ("hangup", true)] {
+		let unit = Unit::new(tag);
+		let temporary = PathBuf::from(format!("/tmp/lr-{tag}.{}", std::process::id()));
+		fs::create_dir_all(&temporary).unwrap();
+		let socket = temporary.join("s");
+		let listener = UnixListener::bind(&socket).unwrap();
+		listener.set_nonblocking(true).unwrap();
+		// Dropping a listener leaves its socket file behind, as being killed would.
+		let listener = connects.then_some(listener);
+
+		let service = unit.service();
+		let session_type = match service.starts_with("user/") {
+			true => "<key>LimitLoadToSessionType</key><string>Background</string>",
+			false => "",
+		};
+		let errors = unit.home.join("supervisor.log");
+		let plist = temporary.join("job.plist");
+		fs::write(
+			&plist,
+			format!(
+				"<plist version=\"1.0\"><dict><key>Label</key><string>{}</string>\
+				 <key>ProgramArguments</key><array><string>{BIN}</string><string>__supervise</string>\
+				 <string>{}</string><string>{service}</string></array><key>RunAtLoad</key><true/>\
+				 <key>StandardErrorPath</key><string>{}</string>{session_type}</dict></plist>",
+				unit.name,
+				socket.display(),
+				errors.display(),
+			),
+		)
+		.unwrap();
+		let (domain, _) = service.rsplit_once('/').unwrap();
+		let loaded = launchctl(&["bootstrap", domain, plist.to_str().unwrap()]);
+		assert!(loaded.status.success(), "{}", stderr(&loaded));
+
+		if let Some(listener) = listener {
+			wait_until("the supervisor connects", || listener.accept().is_ok());
+		}
+
+		wait_until(&format!("the {tag} unit unloads"), || !unit.is_loaded());
+		assert!(!temporary.exists(), "{tag}: {temporary:?} is still there");
+		let expected = if connects { "cannot receive the job" } else { "went away before handing over" };
+		// The supervisor says why just after it asks to be unloaded.
+		wait_until(&format!("the {tag} supervisor says why"), || {
+			fs::read_to_string(&errors).unwrap_or_default().contains(expected)
+		});
+	}
+}
+
 #[test]
 #[ignore = "talks to the real launchd"]
 fn pipe_connects_all_three_streams() {

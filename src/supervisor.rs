@@ -3,10 +3,12 @@
 //! and unloading the job once it's done.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{self, Child, Command, ExitCode, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +18,7 @@ use libc::{
 	c_int, pid_t,
 };
 
+use crate::client::PLIST_NAME;
 use crate::launchd;
 use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
 use crate::sys::{self, Members, Signals};
@@ -35,9 +38,20 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	])
 	.map_err(|e| format!("cannot set up signal handling: {e}"))?;
 
-	let client = UnixStream::connect(socket).map_err(|e| {
-		format!("cannot reach the launchd-run that created {service} ({e}); transient units can't be restarted")
-	})?;
+	let client = match UnixStream::connect(socket) {
+		Ok(client) => client,
+		// The socket is there with nothing listening, so launchd-run was killed before it
+		// could hand us the job.
+		Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+			abandon(Path::new(socket), service);
+			return Err(format!("the launchd-run that created {service} went away before handing over its command"));
+		},
+		Err(e) => {
+			return Err(format!(
+				"cannot reach the launchd-run that created {service} ({e}); transient units can't be restarted"
+			));
+		},
+	};
 	// Whoever is listening there gets to choose what we run.
 	match sys::peer_uid(&client) {
 		Ok(uid) if uid == sys::effective_uid() => {},
@@ -48,9 +62,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		Ok(received) => received,
 		Err(e) => {
 			// The client went away before telling us what to do, so nobody wants this job.
-			if let Err(cleanup) = launchd::bootout(service) {
-				eprintln!("launchd-run: {cleanup}");
-			}
+			abandon(Path::new(socket), service);
 			return Err(format!("cannot receive the job: {e}"));
 		},
 	};
@@ -91,6 +103,24 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 
 	// If the unit stays loaded, how we exit is what `launchctl print` will show.
 	Ok(exit_like(status))
+}
+
+/// Unloads a unit that nobody is going to give a command, and removes what its
+/// launchd-run left behind, if it was killed too abruptly to do that itself.
+fn abandon(socket: &Path, service: &str) {
+	if let Some(directory) = socket.parent() {
+		// Only what launchd-run put there; anything else keeps the directory.
+		let removals =
+			[fs::remove_file(socket), fs::remove_file(directory.join(PLIST_NAME)), fs::remove_dir(directory)];
+		for error in removals.into_iter().filter_map(Result::err) {
+			if error.kind() != io::ErrorKind::NotFound {
+				eprintln!("launchd-run: cannot clean up {}: {error}", directory.display());
+			}
+		}
+	}
+	if let Err(e) = launchd::bootout(service) {
+		eprintln!("launchd-run: {e}");
+	}
 }
 
 /// Tells the client, if there still is one.

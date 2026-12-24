@@ -35,6 +35,9 @@ const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The supervisor has to get its SIGKILLs in before launchd kills the supervisor itself.
 pub const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
+/// What the job definition is called, next to the socket.
+pub const PLIST_NAME: &str = "job.plist";
+
 /// The size of `sockaddr_un.sun_path` on Darwin, including the terminating NUL.
 const SOCKET_PATH_LIMIT: usize = 104;
 
@@ -88,7 +91,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	};
 
 	let rendezvous = Rendezvous::create()?;
-	let plist_path = rendezvous.directory.0.join("job.plist");
+	let plist_path = rendezvous.directory.0.join(PLIST_NAME);
 	let plist = job_plist(domain, &unit, &log, &rendezvous.socket_path, &spec, &properties)?;
 	// launchd refuses a plist others can write, which the umask might otherwise allow.
 	OpenOptions::new()
