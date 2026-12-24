@@ -104,6 +104,15 @@ parsed.
 cargo build --release
 ```
 
+Or with Nix, packaged the [qpkgs](https://github.com/Qyriad/nur-packages) way:
+
+```bash
+nix build
+```
+
+`nix develop` gives you a shell with the toolchain, and `default.nix` and `shell.nix` work with `nix-build` and `nix-shell`.
+qpkgs uses the pipe operator, so that needs turning on: [`pipe-operator`](https://docs.lix.systems/manual/lix/stable/contributing/experimental-features.html) in Lix, [`pipe-operators`](https://nix.dev/manual/nix/latest/development/experimental-features) in Nix.
+
 The end-to-end tests load real jobs into your login session, so they're ignored by default:
 
 ```bash
