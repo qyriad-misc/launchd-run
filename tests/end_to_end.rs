@@ -92,6 +92,41 @@ impl Drop for Unit {
 	}
 }
 
+/// A directory in `/tmp`, whose paths are short enough for a socket, which `$TMPDIR`'s
+/// may not be. Removed when dropped, along with what's in it.
+#[derive(Debug)]
+struct ShortDirectory(PathBuf);
+
+impl ShortDirectory {
+	fn new(tag: &str) -> Self {
+		let path = PathBuf::from(format!("/tmp/lr-{tag}.{}", std::process::id()));
+		fs::create_dir_all(&path).unwrap();
+		Self(path)
+	}
+
+	fn entries(&self) -> usize {
+		fs::read_dir(&self.0).unwrap().count()
+	}
+}
+
+impl Drop for ShortDirectory {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.0);
+	}
+}
+
+/// A process to be killed when dropped, for one that nothing else is going to stop.
+#[derive(Debug)]
+struct Stray<'a>(&'a str);
+
+impl Drop for Stray<'_> {
+	fn drop(&mut self) {
+		if is_running(self.0) {
+			let _ = Command::new("/bin/kill").arg(self.0).status();
+		}
+	}
+}
+
 /// Whatever ran the tests may have had them ignore some signals, as `cmd &` in a script
 /// does, and launchd-run goes along with that.
 fn reset_signals(command: &mut Command) {
@@ -396,23 +431,20 @@ fn stopping_a_waited_on_unit_is_reported_cleanly() {
 fn interrupting_wait_leaves_no_temporary_files() {
 	let unit = Unit::new("tmpdir");
 	// Short enough for a socket path, or we'd fall back to /tmp and test nothing.
-	let temporary = PathBuf::from(format!("/tmp/lr-test.{}", std::process::id()));
-	fs::create_dir_all(&temporary).unwrap();
-	let entries = || fs::read_dir(&temporary).unwrap().count();
+	let temporary = ShortDirectory::new("test");
 
 	let mut client = unit
 		.command(&["--wait", "--quiet", "sh", "-c", "echo up; exec sleep 60"])
-		.env("TMPDIR", &temporary)
+		.env("TMPDIR", &temporary.0)
 		.spawn()
 		.unwrap();
 	wait_until("the command is up", || unit.log() == "up\n");
 	signal(&client, "-INT");
 
 	assert_eq!(wait_for_exit(&mut client).signal(), Some(2));
-	assert_eq!(entries(), 0);
+	assert_eq!(temporary.entries(), 0);
 	// Only the waiting was interrupted.
 	assert!(unit.is_loaded());
-	fs::remove_dir(&temporary).unwrap();
 }
 
 /// The test stands in for the supervisor, and never reports a start, to hold the client
@@ -422,18 +454,17 @@ fn interrupting_wait_leaves_no_temporary_files() {
 fn a_signal_cancels_until_the_command_is_reported_started() {
 	let unit = Unit::new("unstarted");
 	// Short enough for a socket path, or we'd fall back to /tmp and not find it.
-	let temporary = PathBuf::from(format!("/tmp/lr-fake.{}", std::process::id()));
-	fs::create_dir_all(&temporary).unwrap();
+	let temporary = ShortDirectory::new("fake");
 	// launchd never starts a job whose output it can't open, as it can't a socket, so no
 	// real supervisor gets in ahead of us.
-	let unopenable = temporary.join("unopenable");
+	let unopenable = temporary.0.join("unopenable");
 	drop(UnixListener::bind(&unopenable).unwrap());
 	let redirect = format!("StandardOutPath={}", unopenable.display());
 
-	let mut client = unit.command(&["-p", &redirect, "sleep", "60"]).env("TMPDIR", &temporary).spawn().unwrap();
+	let mut client = unit.command(&["-p", &redirect, "sleep", "60"]).env("TMPDIR", &temporary.0).spawn().unwrap();
 	let deadline = Instant::now() + Duration::from_secs(20);
 	let mut supervisor = loop {
-		let mut entries = fs::read_dir(&temporary).unwrap().flatten().map(|entry| entry.path());
+		let mut entries = fs::read_dir(&temporary.0).unwrap().flatten().map(|entry| entry.path());
 		let socket = entries.find(|path| path.is_dir()).map(|directory| directory.join("s"));
 		if let Some(Ok(supervisor)) = socket.map(UnixStream::connect) {
 			break supervisor;
@@ -450,8 +481,6 @@ fn a_signal_cancels_until_the_command_is_reported_started() {
 
 	assert_eq!(wait_for_exit(&mut client).signal(), Some(2));
 	wait_until("nothing is loaded", || !unit.is_loaded());
-	fs::remove_file(&unopenable).unwrap();
-	fs::remove_dir(&temporary).unwrap();
 }
 
 /// Loads a supervisor as launchd-run would, with the test standing in for a launchd-run
@@ -461,9 +490,8 @@ fn a_signal_cancels_until_the_command_is_reported_started() {
 fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
 	for (tag, connects) in [("orphan", false), ("hangup", true)] {
 		let unit = Unit::new(tag);
-		let temporary = PathBuf::from(format!("/tmp/lr-{tag}.{}", std::process::id()));
-		fs::create_dir_all(&temporary).unwrap();
-		let socket = temporary.join("s");
+		let temporary = ShortDirectory::new(tag);
+		let socket = temporary.0.join("s");
 		let listener = UnixListener::bind(&socket).unwrap();
 		listener.set_nonblocking(true).unwrap();
 		// Dropping a listener leaves its socket file behind, as being killed would.
@@ -475,7 +503,7 @@ fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
 			false => "",
 		};
 		let errors = unit.home.join("supervisor.log");
-		let plist = temporary.join("job.plist");
+		let plist = temporary.0.join("job.plist");
 		fs::write(
 			&plist,
 			format!(
@@ -498,7 +526,7 @@ fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
 		}
 
 		wait_until(&format!("the {tag} unit unloads"), || !unit.is_loaded());
-		assert!(!temporary.exists(), "{tag}: {temporary:?} is still there");
+		assert!(!temporary.0.exists(), "{temporary:?} is still there");
 		let expected = if connects { "cannot receive the job" } else { "went away before handing over" };
 		// The supervisor says why just after it asks to be unloaded.
 		wait_until(&format!("the {tag} supervisor says why"), || {
@@ -857,11 +885,10 @@ fn pty_copes_with_a_non_blocking_stdout() {
 fn too_many_open_files_is_reported_and_leaves_nothing() {
 	let unit = Unit::new("manyfds");
 	// Short enough for a socket path, or we'd fall back to /tmp and test nothing.
-	let temporary = PathBuf::from(format!("/tmp/lr-fds.{}", std::process::id()));
-	fs::create_dir_all(&temporary).unwrap();
+	let temporary = ShortDirectory::new("fds");
 
 	let mut command = unit.command(&["--pipe", "--quiet", "--collect", "true"]);
-	command.env("TMPDIR", &temporary);
+	command.env("TMPDIR", &temporary.0);
 	// Every descriptor up to past what select(2) can watch, leaving no gaps to open into.
 	unsafe {
 		command.pre_exec(|| {
@@ -883,8 +910,7 @@ fn too_many_open_files_is_reported_and_leaves_nothing() {
 	assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 	assert!(stderr(&output).contains("too many file descriptors"), "{}", stderr(&output));
 	assert!(!unit.is_loaded());
-	assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
-	fs::remove_dir(&temporary).unwrap();
+	assert_eq!(temporary.entries(), 0);
 }
 
 #[test]
@@ -948,8 +974,8 @@ fn abandoned_process_groups_are_left_running() {
 	assert!(output.status.success(), "{}", stderr(&output));
 
 	let pid = unit.log().trim().to_string();
+	let _sleep = Stray(&pid);
 	assert!(is_running(&pid));
-	assert!(Command::new("/bin/kill").arg(&pid).status().unwrap().success());
 }
 
 #[test]
