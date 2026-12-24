@@ -82,6 +82,8 @@ fn write_dictionary(xml: &mut String, dictionary: &Dictionary) {
 }
 
 fn write_text(xml: &mut String, tag: &str, text: &str) {
+	// Callers turn these away with a better message than we could give.
+	debug_assert!(is_representable(text), "{text:?} can't be written to a plist");
 	xml.push('<');
 	xml.push_str(tag);
 	xml.push('>');
