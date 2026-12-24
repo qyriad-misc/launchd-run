@@ -144,9 +144,70 @@ fn launchctl(arguments: &[&str]) -> Output {
 	Command::new("/bin/launchctl").args(arguments).output().unwrap()
 }
 
+/// Boots a service out when dropped, for one in a domain `Unit` doesn't look in.
+#[derive(Debug)]
+struct Bootout(String);
+
+impl Drop for Bootout {
+	fn drop(&mut self) {
+		launchctl(&["bootout", &self.0]);
+	}
+}
+
+/// A job definition for a test to load by itself. Nothing in it gets escaped.
+fn job_definition(label: &str, arguments: &[&str], more: &str) -> String {
+	let arguments: String = arguments.iter().map(|argument| format!("<string>{argument}</string>")).collect();
+	format!(
+		"<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>RunAtLoad</key><true/>\
+		 <key>ProgramArguments</key><array>{arguments}</array>{more}</dict></plist>"
+	)
+}
+
+/// Connects to a client as its supervisor would. Returns once the client has handed over
+/// the job, with its stderr piped. `temporary` becomes the client's `TMPDIR`.
+///
+/// No real supervisor gets in ahead of us: launchd never starts a job whose output it
+/// can't open, as it can't a socket.
+#[track_caller]
+fn stand_in_for_the_supervisor(unit: &Unit, temporary: &ShortDirectory, arguments: &[&str]) -> (Child, UnixStream) {
+	let unopenable = temporary.0.join("unopenable");
+	drop(UnixListener::bind(&unopenable).unwrap());
+	let redirect = format!("StandardOutPath={}", unopenable.display());
+	let mut command = unit.command(&["-p", &redirect]);
+	command.args(arguments).env("TMPDIR", &temporary.0).stderr(Stdio::piped());
+	let client = command.spawn().unwrap();
+
+	let deadline = Instant::now() + Duration::from_secs(20);
+	let mut supervisor = loop {
+		let mut entries = fs::read_dir(&temporary.0).unwrap().flatten().map(|entry| entry.path());
+		let socket = entries.find(|path| path.is_dir()).map(|directory| directory.join("s"));
+		if let Some(Ok(supervisor)) = socket.map(UnixStream::connect) {
+			break supervisor;
+		}
+		assert!(Instant::now() < deadline, "timed out waiting for the client's socket");
+		sleep(Duration::from_millis(1));
+	};
+	supervisor.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+	let mut length = [0; 4];
+	supervisor.read_exact(&mut length).unwrap();
+	supervisor.read_exact(&mut vec![0; u32::from_le_bytes(length) as usize]).unwrap();
+	(client, supervisor)
+}
+
+/// Sends a report framed as the supervisor frames them.
+fn report(supervisor: &mut UnixStream, json: &str) {
+	supervisor.write_all(&u32::try_from(json.len()).unwrap().to_le_bytes()).unwrap();
+	supervisor.write_all(json.as_bytes()).unwrap();
+}
+
 #[track_caller]
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
-	let deadline = Instant::now() + Duration::from_secs(20);
+	wait_up_to(Duration::from_secs(20), what, condition);
+}
+
+#[track_caller]
+fn wait_up_to(limit: Duration, what: &str, condition: impl Fn() -> bool) {
+	let deadline = Instant::now() + limit;
 	while !condition() {
 		assert!(Instant::now() < deadline, "timed out waiting until {what}");
 		sleep(Duration::from_millis(50));
@@ -337,10 +398,11 @@ fn bootout_stops_a_command_that_ignores_sigterm() {
 #[ignore = "talks to the real launchd"]
 fn launchctl_kill_reaches_the_command() {
 	let unit = Unit::new("kill");
-	let names = ["HUP", "ALRM", "CONT", "INFO", "WINCH"];
+	let names = ["HUP", "QUIT", "ALRM", "CONT", "INFO", "USR1", "USR2", "WINCH"];
 
 	let traps: String = names.iter().map(|name| format!(r#"trap "echo {name}" {name}; "#)).collect();
-	let script = format!("{traps} echo up; while :; do sleep 0.1; done");
+	// SIGQUIT would dump the core of a sleep that hadn't been told to ignore it.
+	let script = format!(r#"{traps} echo up; while :; do (trap "" QUIT; exec sleep 0.1); done"#);
 	assert!(unit.run(&["sh", "-c", &script]).status.success());
 	wait_until("the command is up", || unit.log().starts_with("up\n"));
 
@@ -455,28 +517,9 @@ fn a_signal_cancels_until_the_command_is_reported_started() {
 	let unit = Unit::new("unstarted");
 	// Short enough for a socket path, or we'd fall back to /tmp and not find it.
 	let temporary = ShortDirectory::new("fake");
-	// launchd never starts a job whose output it can't open, as it can't a socket, so no
-	// real supervisor gets in ahead of us.
-	let unopenable = temporary.0.join("unopenable");
-	drop(UnixListener::bind(&unopenable).unwrap());
-	let redirect = format!("StandardOutPath={}", unopenable.display());
 
-	let mut client = unit.command(&["-p", &redirect, "sleep", "60"]).env("TMPDIR", &temporary.0).spawn().unwrap();
-	let deadline = Instant::now() + Duration::from_secs(20);
-	let mut supervisor = loop {
-		let mut entries = fs::read_dir(&temporary.0).unwrap().flatten().map(|entry| entry.path());
-		let socket = entries.find(|path| path.is_dir()).map(|directory| directory.join("s"));
-		if let Some(Ok(supervisor)) = socket.map(UnixStream::connect) {
-			break supervisor;
-		}
-		assert!(Instant::now() < deadline, "timed out waiting for the client's socket");
-		sleep(Duration::from_millis(1));
-	};
-	supervisor.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-	// Once the whole job is here, all that's left for the client is to wait for a report.
-	let mut length = [0; 4];
-	supervisor.read_exact(&mut length).unwrap();
-	supervisor.read_exact(&mut vec![0; u32::from_le_bytes(length) as usize]).unwrap();
+	// Once it has handed over the job, all that's left is for it to wait for a report.
+	let (mut client, _supervisor) = stand_in_for_the_supervisor(&unit, &temporary, &["sleep", "60"]);
 	signal(&client, "-INT");
 
 	assert_eq!(wait_for_exit(&mut client).signal(), Some(2));
@@ -503,20 +546,10 @@ fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
 			false => "",
 		};
 		let errors = unit.home.join("supervisor.log");
+		let more = format!("<key>StandardErrorPath</key><string>{}</string>{session_type}", errors.display());
+		let arguments = [BIN, "__supervise", socket.to_str().unwrap(), &service];
 		let plist = temporary.0.join("job.plist");
-		fs::write(
-			&plist,
-			format!(
-				"<plist version=\"1.0\"><dict><key>Label</key><string>{}</string>\
-				 <key>ProgramArguments</key><array><string>{BIN}</string><string>__supervise</string>\
-				 <string>{}</string><string>{service}</string></array><key>RunAtLoad</key><true/>\
-				 <key>StandardErrorPath</key><string>{}</string>{session_type}</dict></plist>",
-				unit.name,
-				socket.display(),
-				errors.display(),
-			),
-		)
-		.unwrap();
+		fs::write(&plist, job_definition(&unit.name, &arguments, &more)).unwrap();
 		let (domain, _) = service.rsplit_once('/').unwrap();
 		let loaded = launchctl(&["bootstrap", domain, plist.to_str().unwrap()]);
 		assert!(loaded.status.success(), "{}", stderr(&loaded));
@@ -533,6 +566,164 @@ fn a_unit_whose_launchd_run_was_killed_unloads_itself() {
 			fs::read_to_string(&errors).unwrap_or_default().contains(expected)
 		});
 	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn what_wait_reports_about_a_unit_that_cannot_be_removed() {
+	let unit = Unit::new("stuck");
+	let temporary = ShortDirectory::new("stuck");
+	let (client, mut supervisor) = stand_in_for_the_supervisor(&unit, &temporary, &["--wait", "true"]);
+	// Signals would be sent on to this process, so it's one there can't be.
+	report(&mut supervisor, r#"{"Started":{"supervisor_pid":99999999}}"#);
+	report(
+		&mut supervisor,
+		r#"{"outcome":{"ending":{"Exited":0},"runtime":{"secs":1,"nanos":500000000},
+			"cpu_time":{"secs":0,"nanos":250000000},"peak_memory":3145728},"cleanup_error":"launchctl got stuck"}"#,
+	);
+	drop(supervisor);
+
+	let output = finish(client);
+
+	assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+	for expected in [
+		"Finished with result: success\n",
+		"Service runtime: 1.500s\n",
+		"CPU time consumed: 0.250s\n",
+		"Peak memory of largest process: 3.0M\n",
+		"its unit couldn't be removed: launchctl got stuck\n",
+		"Remove it with: launchctl bootout ",
+	] {
+		assert!(stderr(&output).contains(expected), "{expected:?} is missing from {}", stderr(&output));
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn wait_measures_what_the_command_used() {
+	let unit = Unit::new("figures");
+
+	let output = unit.run(&["--wait", "sleep", "0.5"]);
+
+	let stderr = stderr(&output);
+	let figure = |name: &str| -> f64 {
+		let value = stderr.lines().find_map(|line| line.strip_prefix(name)).expect(name);
+		value.trim_end_matches(['s', 'M']).parse().unwrap()
+	};
+	assert!((0.5..20.0).contains(&figure("Service runtime: ")), "{stderr}");
+	assert!(figure("CPU time consumed: ") < 0.5, "{stderr}");
+	// In mebibytes, not the bytes or kibibytes it might be taken for.
+	assert!((0.1..100.0).contains(&figure("Peak memory of largest process: ")), "{stderr}");
+}
+
+/// A job in the user's background domain sees what an SSH login would, and `launchd-run`
+/// has to load its unit there too.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn works_from_a_background_session() {
+	let (outer, inner) = (Unit::new("outer"), Unit::new("inner"));
+	let domain = format!("user/{}", unsafe { libc::getuid() });
+	let _jobs = [&outer, &inner].map(|unit| Bootout(format!("{domain}/{}", unit.name)));
+	let log = outer.home.join("outer.log");
+	let more = format!(
+		"<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string></dict>\
+		 <key>StandardOutPath</key><string>{log}</string><key>StandardErrorPath</key><string>{log}</string>\
+		 <key>LimitLoadToSessionType</key><string>Background</string>",
+		inner.home.display(),
+		log = log.display(),
+	);
+	let arguments = [BIN, "--unit", &inner.name, "--wait", "echo", "from inside"];
+	let plist = outer.home.join("outer.plist");
+	fs::write(&plist, job_definition(&outer.name, &arguments, &more)).unwrap();
+
+	let loaded = launchctl(&["bootstrap", &domain, plist.to_str().unwrap()]);
+	assert!(loaded.status.success(), "{}", stderr(&loaded));
+
+	let said = || fs::read_to_string(&log).unwrap_or_default();
+	// launchd can be slow to get to a background job on a busy machine.
+	wait_up_to(HUNG, "launchd-run finishes", || said().contains("Peak memory"));
+	assert!(said().contains(&format!("({domain}/{})", inner.name)), "{}", said());
+	assert!(said().contains("Finished with result: success"), "{}", said());
+	assert_eq!(inner.log(), "from inside\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_ends_as_sigpipe_would_when_its_output_is_closed() {
+	let unit = Unit::new("ptypipe");
+
+	let script = format!(
+		r#"'{BIN}' --unit {} --collect --pty --quiet yes | head -n 1; echo "${{PIPESTATUS[0]}}""#,
+		unit.name,
+	);
+	let mut shell = Command::new("/bin/bash");
+	shell.args(["-c", &script]).env("HOME", &unit.home).stdin(Stdio::null());
+	let output = collect_output(&mut shell);
+
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "y\r\n141\n", "{}", stderr(&output));
+	assert_eq!(stderr(&output), "");
+	wait_until("the unit unloads", || !unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_and_pipe_together_go_by_whether_we_are_on_a_terminal() {
+	let unit = Unit::new("ptyorpipe");
+	// Only a terminal made for the command is its controlling one.
+	let script = "if (: </dev/tty) 2>/dev/null; then echo own terminal; else echo passed through; fi";
+	let arguments = ["--pty", "--pipe", "--quiet", "--collect", "sh", "-c", script];
+
+	let output = unit.run(&arguments);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "passed through\n", "{}", stderr(&output));
+
+	let terminal = OuterTerminal::open(24, 80);
+	let mut client = terminal.spawn(unit.command(&arguments));
+	terminal.expect("own terminal");
+	assert!(wait_for_exit(&mut client).success());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn our_terminal_type_goes_with_a_new_terminal_alone() {
+	let unit = Unit::new("term");
+
+	for (mode, expected) in [("--pty", "xterm-test\r\n"), ("--pipe", "")] {
+		let mut command = unit.command(&[mode, "--quiet", "--collect", "printenv", "TERM"]);
+		let output = collect_output(command.env("TERM", "xterm-test"));
+		assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{mode}: {}", stderr(&output));
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn the_command_sees_the_name_it_was_run_by() {
+	let unit = Unit::new("argv0");
+
+	let output = unit.run(&["--pipe", "--quiet", "sh", "-c", r#"echo "$0""#]);
+
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "sh\n", "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_negative_niceness_applies() {
+	let unit = Unit::new("nice");
+
+	let output = unit.run(&["--pipe", "--quiet", "--nice", "-5", "sh", "-c", "ps -o nice= -p $$ | tr -d ' '"]);
+
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "-5\n", "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn an_earlier_log_survives_an_attached_run() {
+	let unit = Unit::new("oldlog");
+	fs::create_dir_all(unit.log_path().parent().unwrap()).unwrap();
+	fs::write(unit.log_path(), "from before\n").unwrap();
+
+	assert!(unit.run(&["--pipe", "--quiet", "true"]).status.success());
+
+	assert_eq!(unit.log(), "from before\n");
 }
 
 #[test]
@@ -644,9 +835,11 @@ fn interrupting_at_any_point_leaves_nothing_loaded() {
 	let unit = Unit::new("startup");
 
 	for delay in [0, 3, 6, 10, 15, 20, 30, 45, 70, 120] {
-		let mut client = unit.command(&["--pipe", "--quiet", "--collect", "sleep", "60"]).spawn().unwrap();
+		let mut command = unit.command(&["--pipe", "--quiet", "--collect", "sleep", "60"]);
+		let mut client = command.process_group(0).spawn().unwrap();
 		sleep(Duration::from_millis(delay));
-		signal(&client, "-INT");
+		// As Ctrl-C at a terminal would, which reaches whatever launchd-run has spawned.
+		assert_eq!(unsafe { libc::killpg(client.id() as libc::pid_t, libc::SIGINT) }, 0);
 
 		let status = wait_for_exit(&mut client);
 		assert!(status.signal() == Some(2) || status.code() == Some(130), "after {delay}ms: {status}");
