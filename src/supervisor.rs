@@ -7,9 +7,9 @@ use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{self, Child, Command, ExitCode, ExitStatus};
+use std::process::{self, Child, Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use crate::client::PLIST_NAME;
 use crate::launchd;
-use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
+use crate::protocol::{self, Ending, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
 use crate::sys::{self, Members, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
@@ -91,9 +91,9 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	report(client.as_ref(), &StartReport::Started { supervisor_pid: process::id() as pid_t });
 
 	let outcome = wait(&child, &spec, &signals, started)?;
-	let status = outcome.status();
+	let ending = outcome.ending;
 
-	let remove = spec.removes_after(status);
+	let remove = spec.removes_after(ending);
 	// launchd sends us SIGTERM while doing this, which we've already arranged to survive.
 	let cleanup_error = remove.then(|| launchd::bootout(service).err()).flatten();
 	// The command's fate gets reported either way.
@@ -103,7 +103,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	report(client.as_ref(), &FinishReport { outcome, cleanup_error });
 
 	// If the unit stays loaded, how we exit is what `launchctl print` will show.
-	Ok(exit_like(status))
+	Ok(exit_like(ending))
 }
 
 /// Unloads a unit that nobody is going to give a command, and removes what its
@@ -305,7 +305,7 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 
 	let time = |spent: libc::timeval| Duration::new(spent.tv_sec as u64, spent.tv_usec as u32 * 1000);
 	Ok(Outcome {
-		wait_status,
+		ending: Ending::from_wait_status(wait_status),
 		runtime,
 		cpu_time: time(usage.ru_utime) + time(usage.ru_stime),
 		// Darwin reports this in bytes, unlike Linux's kibibytes.
@@ -333,16 +333,14 @@ fn terminate_leftovers(members: Members, kill_at: Instant) {
 }
 
 /// Ends the supervisor the way the command ended.
-fn exit_like(status: ExitStatus) -> ExitCode {
-	if let Some(signal) = status.signal() {
-		// Re-raising a signal that dumps core would make macOS file a crash report
-		// against launchd-run, so only the quiet ones are passed on as signals.
-		const QUIET: [c_int; 8] = [SIGHUP, SIGINT, SIGKILL, libc::SIGPIPE, libc::SIGALRM, SIGTERM, SIGUSR1, SIGUSR2];
-		if QUIET.contains(&signal) {
-			sys::die_by_signal(signal);
-		}
-		return ExitCode::from(128 + signal as u8);
+fn exit_like(ending: Ending) -> ExitCode {
+	// Re-raising a signal that dumps core would make macOS file a crash report against
+	// launchd-run, so only the quiet ones are passed on as signals.
+	const QUIET: [c_int; 8] = [SIGHUP, SIGINT, SIGKILL, libc::SIGPIPE, libc::SIGALRM, SIGTERM, SIGUSR1, SIGUSR2];
+	if let Ending::Signaled(signal) = ending
+		&& QUIET.contains(&signal)
+	{
+		sys::die_by_signal(signal);
 	}
-
-	ExitCode::from(status.code().unwrap_or(1) as u8)
+	ExitCode::from(ending.exit_code())
 }

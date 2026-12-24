@@ -8,9 +8,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 use std::time::Duration;
 
 use libc::c_int;
@@ -114,9 +112,9 @@ pub enum StdioTarget {
 }
 
 impl JobSpec {
-	/// Whether the unit is to be unloaded once the command has exited like this.
-	pub fn removes_after(&self, status: ExitStatus) -> bool {
-		match status.success() {
+	/// Whether the unit is to be unloaded once the command has ended like this.
+	pub fn removes_after(&self, ending: Ending) -> bool {
+		match ending.success() {
 			true => self.remove_on_success,
 			false => self.remove_on_failure,
 		}
@@ -145,8 +143,7 @@ pub struct FinishReport {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Outcome {
-	/// As returned by wait(2); see `status`.
-	pub wait_status: i32,
+	pub ending: Ending,
 	pub runtime: Duration,
 	/// User and system time of the main process and the children it waited for.
 	pub cpu_time: Duration,
@@ -154,9 +151,33 @@ pub struct Outcome {
 	pub peak_memory: u64,
 }
 
-impl Outcome {
-	pub fn status(&self) -> ExitStatus {
-		ExitStatus::from_raw(self.wait_status)
+/// How a command came to an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+	Exited(u8),
+	/// The signal that killed it.
+	Signaled(c_int),
+}
+
+impl Ending {
+	/// From what wait(2) reports about a process that's gone, as opposed to stopped.
+	pub fn from_wait_status(status: c_int) -> Self {
+		match libc::WIFSIGNALED(status) {
+			true => Self::Signaled(libc::WTERMSIG(status)),
+			false => Self::Exited(libc::WEXITSTATUS(status) as u8),
+		}
+	}
+
+	pub fn success(self) -> bool {
+		self == Self::Exited(0)
+	}
+
+	/// The exit code a shell would report this as.
+	pub fn exit_code(self) -> u8 {
+		match self {
+			Self::Exited(code) => code,
+			Self::Signaled(signal) => 128 + signal as u8,
+		}
 	}
 }
 

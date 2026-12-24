@@ -9,7 +9,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -21,7 +20,7 @@ use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
 use crate::property::Properties;
-use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
+use crate::protocol::{self, Ending, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
 use crate::sys::{self, Signals};
 use crate::{supervisor, tty};
 
@@ -181,7 +180,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 	let (FinishReport { outcome, cleanup_error }, _) = protocol::receive(&supervisor).map_err(lost)?;
 	wait_for_hangup(&supervisor);
-	if cleanup_error.is_none() && spec.removes_after(outcome.status()) {
+	if cleanup_error.is_none() && spec.removes_after(outcome.ending) {
 		launchd::wait_until_unloaded(&service);
 	}
 
@@ -196,16 +195,16 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	if let Some(error) = cleanup_error {
 		note!("launchd-run: the command finished, but its unit couldn't be removed: {error}");
 		note!("Remove it with: launchctl bootout {service}");
-	} else if !cli.quiet && !outcome.status().success() && launchd::is_loaded(&service)? {
+	} else if !cli.quiet && !outcome.ending.success() && launchd::is_loaded(&service)? {
 		note!("The failed unit is still loaded; remove it with: launchctl bootout {service}");
 	}
 	if let Some(error) = input_error {
 		note!("launchd-run: cannot read our stdin, so the command's input was cut short: {error}");
-		if outcome.status().success() {
+		if outcome.ending.success() {
 			return Ok(ExitCode::FAILURE);
 		}
 	}
-	Ok(exit_code(&outcome))
+	Ok(ExitCode::from(outcome.ending.exit_code()))
 }
 
 /// Waits for the supervisor to say how starting went, or for a signal to cancel it.
@@ -257,20 +256,12 @@ fn wait_for_hangup(supervisor: &UnixStream) {
 	let _ = protocol::receive::<IgnoredAny>(supervisor);
 }
 
-/// Exits the way a shell would report the command's fate.
-fn exit_code(outcome: &Outcome) -> ExitCode {
-	let status = outcome.status();
-	let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-	ExitCode::from(code as u8)
-}
-
 /// The block `systemd-run --wait` prints, as far as we can know the same things.
 fn summary(outcome: &Outcome) -> String {
-	let status = outcome.status();
-	let (result, terminated) = match (status.code(), status.signal()) {
-		(Some(0), _) => ("success", "status=0".to_string()),
-		(Some(code), _) => ("exit-code", format!("status={code}")),
-		(None, signal) => ("signal", format!("signal={}", signal.unwrap_or(0))),
+	let (result, terminated) = match outcome.ending {
+		Ending::Exited(0) => ("success", "status=0".to_string()),
+		Ending::Exited(code) => ("exit-code", format!("status={code}")),
+		Ending::Signaled(signal) => ("signal", format!("signal={signal}")),
 	};
 
 	format!(
