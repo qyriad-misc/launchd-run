@@ -10,11 +10,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_launchd-run");
+
+/// Long enough that only a hang runs into it, and longer than launchd-run gives a unit to
+/// start, so that what it says about that gets seen.
+const HUNG: Duration = Duration::from_secs(120);
 
 /// A unit name, and a scratch `HOME` to keep its log in. Cleans up both when dropped.
 #[derive(Debug)]
@@ -34,13 +38,13 @@ impl Unit {
 
 	fn command(&self, arguments: &[&str]) -> Command {
 		let mut command = Command::new(BIN);
-		command.args(["--unit", &self.name]).args(arguments).env("HOME", &self.home);
+		command.args(["--unit", &self.name]).args(arguments).env("HOME", &self.home).stdin(Stdio::null());
 		reset_signals(&mut command);
 		command
 	}
 
 	fn run(&self, arguments: &[&str]) -> Output {
-		self.command(arguments).output().unwrap()
+		collect_output(&mut self.command(arguments))
 	}
 
 	fn log_path(&self) -> PathBuf {
@@ -125,8 +129,69 @@ fn wait_for_exit(child: &mut Child) -> ExitStatus {
 		if let Some(status) = child.try_wait().unwrap() {
 			return status;
 		}
-		assert!(Instant::now() < deadline, "timed out waiting for launchd-run to exit");
+		if Instant::now() >= deadline {
+			let _ = child.kill();
+			panic!("timed out waiting for launchd-run to exit");
+		}
 		sleep(Duration::from_millis(50));
+	}
+}
+
+/// `Child::wait_with_output`, except that a child that hangs, or whose output is never
+/// closed, fails its test.
+#[track_caller]
+fn finish(mut child: Child) -> Output {
+	fn collect(source: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+		let (sender, receiver) = mpsc::channel();
+		std::thread::spawn(move || {
+			let mut collected = Vec::new();
+			if let Some(mut source) = source {
+				source.read_to_end(&mut collected).unwrap();
+			}
+			// Nobody's listening if the test has given up.
+			let _ = sender.send(collected);
+		});
+		receiver
+	}
+
+	drop(child.stdin.take());
+	let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+	let deadline = Instant::now() + HUNG;
+	let status = loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			break status;
+		}
+		if Instant::now() >= deadline {
+			let _ = child.kill();
+			panic!("timed out waiting for launchd-run to exit");
+		}
+		sleep(Duration::from_millis(10));
+	};
+	let rest = |output: mpsc::Receiver<Vec<u8>>| {
+		let left = deadline.saturating_duration_since(Instant::now());
+		output.recv_timeout(left).expect("timed out waiting for the output to end")
+	};
+	Output { status, stdout: rest(stdout), stderr: rest(stderr) }
+}
+
+/// `Command::output`, bounded like `finish`. Stdin is left as the command has it.
+#[track_caller]
+fn collect_output(command: &mut Command) -> Output {
+	finish(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
+}
+
+/// `Read::read_exact`, except that output that never comes fails the test.
+#[track_caller]
+fn read_exactly(source: &mut (impl Read + AsRawFd), buffer: &mut [u8]) {
+	let deadline = Instant::now() + HUNG;
+	let mut filled = 0;
+	while filled < buffer.len() {
+		let mut wanted = libc::pollfd { fd: source.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+		let left = deadline.saturating_duration_since(Instant::now()).as_millis() as libc::c_int;
+		assert!(unsafe { libc::poll(&mut wanted, 1, left) } > 0, "timed out waiting for output");
+		let read = source.read(&mut buffer[filled..]).unwrap();
+		assert!(read > 0, "the output ended early");
+		filled += read;
 	}
 }
 
@@ -145,12 +210,12 @@ fn stderr(output: &Output) -> String {
 fn runs_detached_then_unloads() {
 	let unit = Unit::new("detached");
 
-	let output = unit
-		.command(&["-E", "GIVEN=spaced  out & <quoted>", "-E", "PASSED", "sh", "-c"])
-		.arg(r#"echo "$GIVEN"; echo "$PASSED"; pwd"#)
-		.env("PASSED", "from the caller")
-		.output()
-		.unwrap();
+	let output = collect_output(
+		unit
+			.command(&["-E", "GIVEN=spaced  out & <quoted>", "-E", "PASSED", "sh", "-c"])
+			.arg(r#"echo "$GIVEN"; echo "$PASSED"; pwd"#)
+			.env("PASSED", "from the caller"),
+	);
 
 	assert!(output.status.success(), "{}", stderr(&output));
 	assert!(stderr(&output).contains(&format!("Running as unit: {}", unit.name)));
@@ -264,7 +329,7 @@ fn unusual_umasks_are_fine() {
 				Ok(())
 			});
 		}
-		let output = command.output().unwrap();
+		let output = collect_output(&mut command);
 
 		assert!(output.status.success(), "umask {mask:o}: {}", stderr(&output));
 		wait_until("the unit unloads", || !unit.is_loaded());
@@ -317,7 +382,7 @@ fn stopping_a_waited_on_unit_is_reported_cleanly() {
 	wait_until("the command is up", || unit.log() == "up\n");
 	launchctl(&["bootout", &unit.service()]);
 
-	let output = waiting.wait_with_output().unwrap();
+	let output = finish(waiting);
 	assert_eq!(output.status.code(), Some(128 + 15), "{}", stderr(&output));
 	// It was unloaded, so there's nothing to tell the user to remove.
 	assert!(!stderr(&output).contains("still loaded"), "{}", stderr(&output));
@@ -455,7 +520,7 @@ fn pipe_connects_all_three_streams() {
 		.spawn()
 		.unwrap();
 	child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
-	let output = child.wait_with_output().unwrap();
+	let output = finish(child);
 
 	assert!(output.status.success(), "{}", stderr(&output));
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "out: hello\n");
@@ -470,7 +535,9 @@ fn pipe_delivers_sigpipe_in_a_pipeline() {
 	let unit = Unit::new("sigpipe");
 
 	let script = format!(r#"'{BIN}' --unit {} --collect --pipe --quiet yes | head -n 1"#, unit.name);
-	let output = Command::new("/bin/sh").args(["-c", &script]).env("HOME", &unit.home).output().unwrap();
+	let mut shell = Command::new("/bin/sh");
+	shell.args(["-c", &script]).env("HOME", &unit.home).stdin(Stdio::null());
+	let output = collect_output(&mut shell);
 
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "y\n");
 	assert_eq!(stderr(&output), "");
@@ -489,11 +556,11 @@ fn signals_to_an_attached_client_reach_the_whole_command() {
 		.spawn()
 		.unwrap();
 	let mut up = [0; 3];
-	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+	read_exactly(client.stdout.as_mut().unwrap(), &mut up);
 
 	let pid = client.id().to_string();
 	assert!(Command::new("/bin/kill").args(["-INT", &pid]).status().unwrap().success());
-	let status = client.wait().unwrap();
+	let status = wait_for_exit(&mut client);
 
 	assert_eq!(status.code(), Some(128 + 2));
 	wait_until("the unit unloads", || !unit.is_loaded());
@@ -515,10 +582,10 @@ fn signals_that_were_ignored_stay_ignored() {
 	}
 	let mut client = command.spawn().unwrap();
 	let mut up = [0; 3];
-	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+	read_exactly(client.stdout.as_mut().unwrap(), &mut up);
 	signal(&client, "-INT");
 
-	let output = client.wait_with_output().unwrap();
+	let output = finish(client);
 	assert_eq!(output.status.code(), Some(0));
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
 }
@@ -535,10 +602,10 @@ fn user_signals_to_an_attached_client_reach_the_command() {
 		.spawn()
 		.unwrap();
 	let mut up = [0; 3];
-	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+	read_exactly(client.stdout.as_mut().unwrap(), &mut up);
 	signal(&client, "-USR1");
 
-	let output = client.wait_with_output().unwrap();
+	let output = finish(client);
 	assert_eq!(output.status.code(), Some(0));
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "got it\n");
 }
@@ -564,11 +631,11 @@ fn interrupting_at_any_point_leaves_nothing_loaded() {
 fn pty_gives_the_command_a_terminal() {
 	let unit = Unit::new("pty");
 
-	let output = unit
-		.command(&["--pty", "--quiet", "--collect", "-E", "TERM=vt100", "sh", "-c"])
-		.arg(r#"test -t 0 && test -t 1 && test -t 2 && echo "terminal: $TERM"; echo via-tty >/dev/tty; exit 5"#)
-		.output()
-		.unwrap();
+	let output = collect_output(
+		unit
+			.command(&["--pty", "--quiet", "--collect", "-E", "TERM=vt100", "sh", "-c"])
+			.arg(r#"test -t 0 && test -t 1 && test -t 2 && echo "terminal: $TERM"; echo via-tty >/dev/tty; exit 5"#),
+	);
 
 	assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "terminal: vt100\r\nvia-tty\r\n");
@@ -587,7 +654,7 @@ fn pty_passes_on_piped_input_and_its_end() {
 		.spawn()
 		.unwrap();
 	child.stdin.take().unwrap().write_all(b"abc").unwrap();
-	let output = child.wait_with_output().unwrap();
+	let output = finish(child);
 
 	assert!(output.status.success());
 	// Nothing but wc's answer: the input isn't echoed back.
@@ -710,7 +777,7 @@ fn pty_follows_our_terminal() {
 	terminal.expect("exited 130");
 	// `stty -a` lists a disabled flag as `-icanon`.
 	terminal.expect(" icanon");
-	assert!(shell.wait().unwrap().success());
+	assert!(wait_for_exit(&mut shell).success());
 }
 
 #[test]
@@ -729,7 +796,7 @@ fn pty_passes_on_long_lines_of_piped_input() {
 	client.stdin.take().unwrap().write_all(&input).unwrap();
 
 	assert!(wait_for_exit(&mut client).success());
-	let output = client.wait_with_output().unwrap();
+	let output = finish(client);
 	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "8001");
 }
 
@@ -777,6 +844,7 @@ fn pty_copes_with_a_non_blocking_stdout() {
 		command.spawn().unwrap()
 	};
 	sleep(Duration::from_secs(1));
+	ours.set_read_timeout(Some(HUNG)).unwrap();
 	let mut output = String::new();
 	ours.read_to_string(&mut output).unwrap();
 
@@ -810,7 +878,7 @@ fn too_many_open_files_is_reported_and_leaves_nothing() {
 			Ok(())
 		});
 	}
-	let output = command.output().unwrap();
+	let output = collect_output(&mut command);
 
 	assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 	assert!(stderr(&output).contains("too many file descriptors"), "{}", stderr(&output));
@@ -965,11 +1033,11 @@ fn pty_reports_input_it_cannot_read() {
 	let unit = Unit::new("ptydir");
 
 	// Reading a directory fails.
-	let output = unit
-		.command(&["--pty", "--quiet", "cat"])
-		.stdin(File::open(&unit.home).unwrap())
-		.output()
-		.unwrap();
+	let output = collect_output(
+		unit
+			.command(&["--pty", "--quiet", "cat"])
+			.stdin(File::open(&unit.home).unwrap()),
+	);
 
 	assert_eq!(output.status.code(), Some(1));
 	assert!(stderr(&output).contains("cannot read our stdin"), "{}", stderr(&output));
@@ -1038,12 +1106,12 @@ fn unusable_redirections_are_reported() {
 fn pty_keeps_a_terminal_type_given_as_a_property() {
 	let unit = Unit::new("ptyterm");
 
-	let output = unit
-		.command(&["--pty", "--quiet", "-p", "EnvironmentVariables.TERM=dumb", "sh", "-c", "echo $TERM"])
-		.env("TERM", "xterm")
-		.stdin(Stdio::null())
-		.output()
-		.unwrap();
+	let output = collect_output(
+		unit
+			.command(&["--pty", "--quiet", "-p", "EnvironmentVariables.TERM=dumb", "sh", "-c", "echo $TERM"])
+			.env("TERM", "xterm")
+			.stdin(Stdio::null()),
+	);
 
 	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "dumb", "{}", stderr(&output));
 }
@@ -1066,7 +1134,7 @@ fn commands_run_where_asked() {
 	fs::create_dir(&directory).unwrap();
 
 	for options in [&["--same-dir"][..], &["--working-directory=."], &["-p", "WorkingDirectory=."]] {
-		let output = unit.command(options).args(["/bin/pwd", "-P"]).current_dir(&directory).output().unwrap();
+		let output = collect_output(unit.command(options).args(["/bin/pwd", "-P"]).current_dir(&directory));
 		assert!(output.status.success(), "{}", stderr(&output));
 		wait_until("the unit unloads", || !unit.is_loaded());
 		assert_eq!(unit.log(), format!("{}\n", directory.display()), "{options:?}");
@@ -1117,7 +1185,7 @@ fn failures_after_the_delay_are_not_silent() {
 		if collect {
 			command.arg("--collect");
 		}
-		assert!(command.arg(&program).status().unwrap().success());
+		assert!(collect_output(command.arg(&program)).status.success());
 		fs::remove_file(&program).unwrap();
 
 		match collect {
