@@ -32,9 +32,11 @@ pub struct Properties {
 #[derive(Debug, Clone, Copy)]
 enum Kind {
 	Boolean,
+	AbandonProcessGroup,
 	Nice,
 	ExitTimeOut,
 	Path,
+	WorkingDirectory,
 	ProcessType,
 	Umask,
 	/// `KEY.NAME=VALUE`
@@ -45,7 +47,7 @@ enum Kind {
 }
 
 const KEYS: &[(&str, Kind)] = &[
-	("AbandonProcessGroup", Kind::Boolean),
+	("AbandonProcessGroup", Kind::AbandonProcessGroup),
 	("Debug", Kind::Boolean),
 	("EnvironmentVariables", Kind::Environment),
 	("ExitTimeOut", Kind::ExitTimeOut),
@@ -62,7 +64,7 @@ const KEYS: &[(&str, Kind)] = &[
 	("StandardInPath", Kind::Path),
 	("StandardOutPath", Kind::Path),
 	("Umask", Kind::Umask),
-	("WorkingDirectory", Kind::Path),
+	("WorkingDirectory", Kind::WorkingDirectory),
 ];
 
 const PROCESS_TYPES: &[&str] = &["Background", "Standard", "Adaptive", "Interactive"];
@@ -158,81 +160,82 @@ impl Properties {
 		let Some(&(_, kind)) = KEYS.iter().find(|(known, _)| *known == key) else {
 			return Err(unknown(key));
 		};
-		match (kind, member) {
+		let value: Value = match (kind, member) {
 			(Kind::Environment, Some(member)) if !member.is_empty() => {
 				self.environment.insert(member.to_string(), value.to_string());
 				return Ok(());
 			},
 			(Kind::Environment, _) => return Err(format!("write it as {key}.NAME=VALUE")),
-			(Kind::SoftLimit | Kind::HardLimit, member) => {
-				let resource = Resource::ALL.into_iter().find(|resource| member == Some(resource.name()));
-				let resource = resource.ok_or_else(|| {
-					let names = Resource::ALL.map(Resource::name);
-					format!("write it as {key}.RESOURCE=NUMBER, with one of {names:?}")
-				})?;
-				// Anything larger means no limit at all to setrlimit(2).
-				let number = value.parse::<u64>().ok().filter(|&number| i64::try_from(number).is_ok());
-				let number = Some(number.ok_or("expected a whole number")?);
-				let limit = self.limits.entry(resource).or_default();
-				match kind {
-					Kind::HardLimit => limit.hard = number,
-					_ => limit.soft = number,
-				}
+			(Kind::SoftLimit, member) => {
+				let (resource, number) = resource_limit(key, member, value)?;
+				self.limits.entry(resource).or_default().soft = Some(number);
+				return Ok(());
+			},
+			(Kind::HardLimit, member) => {
+				let (resource, number) = resource_limit(key, member, value)?;
+				self.limits.entry(resource).or_default().hard = Some(number);
 				return Ok(());
 			},
 			(_, Some(_)) => return Err(format!("{key} has no members")),
-			(_, None) => {},
-		}
-
-		let value: Value = match kind {
-			Kind::Boolean => boolean(value)?.into(),
+			(Kind::WorkingDirectory, None) => {
+				self.working_directory = Some(current_directory.join(value));
+				return Ok(());
+			},
+			(Kind::ExitTimeOut, None) => {
+				self.exit_timeout = Some(exit_timeout(value)?);
+				return Ok(());
+			},
+			(Kind::AbandonProcessGroup, None) => {
+				self.abandon_process_group = boolean(value)?;
+				self.abandon_process_group.into()
+			},
+			(Kind::Boolean, None) => boolean(value)?.into(),
 			// setpriority(2)'s range. launchd quietly clamps what's outside it.
-			Kind::Nice => match value.parse::<i64>() {
+			(Kind::Nice, None) => match value.parse::<i64>() {
 				Ok(nice @ -20..=20) => nice.into(),
 				_ => return Err("expected a whole number from -20 to 20".to_string()),
 			},
-			Kind::ExitTimeOut => {
-				let longest = LAUNCHD_LONGEST_EXIT_TIMEOUT - STOP_TIMEOUT_MARGIN.as_secs();
-				let seconds = match value.parse::<u64>() {
-					Ok(0) => {
-						return Err("launchd.plist(5) says 0 means no limit, but launchd then kills the unit at once \
-							(as of macOS 27)".to_string());
-					},
-					Ok(seconds) if seconds > longest => {
-						return Err(format!("the most is {longest}: launchd gives a job no more than \
-							{LAUNCHD_LONGEST_EXIT_TIMEOUT} seconds to stop, and launchd-run needs some of them"));
-					},
-					Ok(seconds) => seconds,
-					Err(_) => return Err("expected a number of seconds".to_string()),
-				};
-				self.exit_timeout = Some(seconds as u32);
-				return Ok(());
-			},
-			Kind::Path => {
-				let path = current_directory.join(value);
-				if key == "WorkingDirectory" {
-					self.working_directory = Some(path);
-					return Ok(());
-				}
-				path.to_str().ok_or("the path isn't UTF-8")?.into()
-			},
-			Kind::ProcessType if !PROCESS_TYPES.contains(&value) => {
+			(Kind::Path, None) => current_directory.join(value).to_str().ok_or("the path isn't UTF-8")?.into(),
+			(Kind::ProcessType, None) if !PROCESS_TYPES.contains(&value) => {
 				return Err(format!("expected one of {PROCESS_TYPES:?}"));
 			},
-			Kind::ProcessType => value.into(),
+			(Kind::ProcessType, None) => value.into(),
 			// launchd reads it with strtoul(3), so without the leading 0 it would be decimal.
-			Kind::Umask => match value.starts_with('0') && u16::from_str_radix(value, 8).is_ok_and(|mask| mask <= 0o777) {
-				true => value.into(),
-				false => return Err("expected an octal mask with a leading 0, such as 022".to_string()),
+			(Kind::Umask, None) => {
+				match value.starts_with('0') && u16::from_str_radix(value, 8).is_ok_and(|mask| mask <= 0o777) {
+					true => value.into(),
+					false => return Err("expected an octal mask with a leading 0, such as 022".to_string()),
+				}
 			},
-			Kind::Environment | Kind::SoftLimit | Kind::HardLimit => unreachable!("handled above"),
 		};
 
-		if key == "AbandonProcessGroup" {
-			self.abandon_process_group = value == Value::Boolean(true);
-		}
 		self.job.insert(key.to_string(), value);
 		Ok(())
+	}
+}
+
+/// The value of `SoftResourceLimits.RESOURCE=NUMBER` or its `Hard` counterpart.
+fn resource_limit(key: &str, member: Option<&str>, value: &str) -> Result<(Resource, u64), String> {
+	let resource = Resource::ALL.into_iter().find(|resource| member == Some(resource.name()));
+	let resource = resource.ok_or_else(|| {
+		let names = Resource::ALL.map(Resource::name);
+		format!("write it as {key}.RESOURCE=NUMBER, with one of {names:?}")
+	})?;
+	// Anything larger means no limit at all to setrlimit(2).
+	let number = value.parse::<u64>().ok().filter(|&number| i64::try_from(number).is_ok());
+	Ok((resource, number.ok_or("expected a whole number")?))
+}
+
+/// The value of `ExitTimeOut`, which has to leave the supervisor time to do its own killing.
+fn exit_timeout(value: &str) -> Result<u32, String> {
+	let longest = LAUNCHD_LONGEST_EXIT_TIMEOUT - STOP_TIMEOUT_MARGIN.as_secs();
+	match value.parse::<u64>() {
+		Ok(0) => Err("launchd.plist(5) says 0 means no limit, but launchd then kills the unit at once \
+			(as of macOS 27)".to_string()),
+		Ok(seconds) if seconds > longest => Err(format!("the most is {longest}: launchd gives a job no more than \
+			{LAUNCHD_LONGEST_EXIT_TIMEOUT} seconds to stop, and launchd-run needs some of them")),
+		Ok(seconds) => Ok(seconds as u32),
+		Err(_) => Err("expected a number of seconds".to_string()),
 	}
 }
 
