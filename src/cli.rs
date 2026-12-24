@@ -15,6 +15,10 @@ pub struct Cli {
 	#[arg(long)]
 	pub wait: bool,
 
+	/// Connect the command to our stdin, stdout and stderr, and wait for it
+	#[arg(short = 'P', long)]
+	pub pipe: bool,
+
 	/// Don't print informational messages
 	#[arg(short, long)]
 	pub quiet: bool,
@@ -24,7 +28,7 @@ pub struct Cli {
 	pub collect: bool,
 
 	/// Keep the unit loaded after the command exits successfully
-	#[arg(short, long, conflicts_with = "wait")]
+	#[arg(short, long, conflicts_with_all = ["wait", "pipe"])]
 	pub remain_after_exit: bool,
 
 	/// Set an environment variable; without =VALUE, pass on the current one

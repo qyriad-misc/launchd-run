@@ -5,7 +5,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,7 +19,7 @@ use libc::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, c_int};
 use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
-use crate::protocol::{self, JobSpec, Outcome, Report};
+use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
 use crate::sys::{self, Signals};
 use crate::supervisor;
 
@@ -50,10 +50,15 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 
 	let spec = job_spec(&cli, domain)?;
-	let log = log_path(domain, &unit)?;
-	// Until the command starts, a signal cancels it.
+	// Until the command starts, a signal cancels it. After that, if we're attached to it
+	// we're part of its pipeline, and what's sent to us is passed on.
 	let signals = Signals::catch_unless_ignored(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
 		.map_err(|e| format!("cannot set up signal handling: {e}"))?;
+	let descriptors: &[RawFd] = match spec.stdio {
+		Stdio::Client => &[0, 1, 2],
+		Stdio::Job => &[],
+	};
+	let log = log_path(domain, &unit)?;
 
 	let rendezvous = Rendezvous::create()?;
 	let plist_path = rendezvous.directory.0.join("job.plist");
@@ -91,31 +96,40 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	};
 
 	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", log.display());
-	protocol::send(&supervisor, &spec, &[]).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
+	protocol::send(&supervisor, &spec, descriptors).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
 	let (report, _) = protocol::receive::<Report>(&supervisor).map_err(lost)?;
 
-	match report {
-		Report::Started => {},
+	let supervisor_pid = match report {
+		Report::Started(pid) => pid,
 		Report::Failed(message) => {
 			wait_for_hangup(&supervisor);
 			launchd::wait_until_unloaded(&service);
 			return Err(message);
 		},
 		Report::Exited { .. } => return Err("the supervisor reported an exit before a start".to_string()),
-	}
+	};
 
 	if !cli.quiet {
 		note!("Running as unit: {unit} ({service})");
-		note!("Logs: {}", log.display());
-	}
-	// From here on, interrupting us only means no longer waiting.
-	if let Some(&signal) = signals.release().first() {
-		sys::die_by_signal(signal);
-	}
-	if !cli.wait {
-		return Ok(ExitCode::SUCCESS);
+		if spec.stdio == Stdio::Job {
+			note!("Logs: {}", log.display());
+		}
 	}
 
+	let mut signals = Some(signals);
+	if spec.stdio == Stdio::Job {
+		// From here on, interrupting us only means no longer waiting.
+		if let Some(&signal) = signals.take().map(Signals::release).unwrap_or_default().first() {
+			sys::die_by_signal(signal);
+		}
+		if !cli.wait {
+			return Ok(ExitCode::SUCCESS);
+		}
+	}
+
+	if let Some(signals) = &signals {
+		forward_signals_until_readable(signals, &supervisor, supervisor_pid).map_err(lost)?;
+	}
 	let (outcome, cleanup_error) = match protocol::receive::<Report>(&supervisor).map_err(lost)? {
 		(Report::Exited { outcome, cleanup_error }, _) => (outcome, cleanup_error),
 		(report, _) => return Err(format!("unexpected report from the supervisor: {report:?}")),
@@ -125,14 +139,32 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		launchd::wait_until_unloaded(&service);
 	}
 
-	if !cli.quiet {
+	// The job's own log only has something in it if the supervisor had trouble.
+	if spec.stdio == Stdio::Client && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
+		let _ = fs::remove_file(&log);
+	}
+
+	if cli.wait && !cli.quiet {
 		let _ = io::stderr().write_all(summary(&outcome).as_bytes());
 	}
 	if let Some(error) = cleanup_error {
 		note!("launchd-run: the command finished, but its unit couldn't be removed: {error}");
 		note!("Remove it with: launchctl bootout {service}");
+	} else if !cli.quiet && !outcome.status().success() && launchd::is_loaded(&service)? {
+		note!("The failed unit is still loaded; remove it with: launchctl bootout {service}");
 	}
 	Ok(exit_code(&outcome))
+}
+
+/// Passes our signals on to the supervisor until it has something to say.
+fn forward_signals_until_readable(signals: &Signals, supervisor: &UnixStream, supervisor_pid: i32) -> io::Result<()> {
+	loop {
+		let ready = sys::wait_readable(&[supervisor.as_raw_fd(), signals.descriptor()], None)?;
+		signals.drain().into_iter().for_each(|signal| sys::send_signal(supervisor_pid, signal));
+		if ready[0] {
+			return Ok(());
+		}
+	}
 }
 
 /// Waits for the supervisor to exit, at which point launchd can unload the job.
@@ -208,6 +240,10 @@ fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
 		remove_on_failure: cli.collect,
 		stop_timeout: DEFAULT_STOP_TIMEOUT,
 		abandon_process_group: false,
+		stdio: match cli.pipe {
+			true => Stdio::Client,
+			false => Stdio::Job,
+		},
 	})
 }
 

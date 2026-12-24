@@ -160,6 +160,17 @@ pub fn die_by_signal(signal: c_int) {
 	}
 }
 
+pub fn send_signal(pid: pid_t, signal: c_int) {
+	if unsafe { libc::kill(pid, signal) } == -1 {
+		let error = io::Error::last_os_error();
+		// ESRCH means it's already gone, which is as good as delivered. Anything else,
+		// such as a process now running as another user under sudo, is worth knowing.
+		if error.raw_os_error() != Some(libc::ESRCH) {
+			note!("launchd-run: cannot signal process {pid}: {error}");
+		}
+	}
+}
+
 /// Reaps `pid` if it has exited, returning its wait status and resource usage.
 pub fn try_wait(pid: pid_t) -> io::Result<Option<(c_int, libc::rusage)>> {
 	let mut status = 0;
@@ -183,8 +194,7 @@ pub fn others_in_group(group: pid_t) -> Vec<pid_t> {
 
 pub fn signal_others_in_group(group: pid_t, signal: c_int) {
 	for pid in others_in_group(group) {
-		// Failure means it has exited since we listed it.
-		unsafe { libc::kill(pid, signal) };
+		send_signal(pid, signal);
 	}
 }
 

@@ -35,6 +35,16 @@ pub struct JobSpec {
 	pub stop_timeout: Duration,
 	/// Leave other processes running when the main one exits.
 	pub abandon_process_group: bool,
+	pub stdio: Stdio,
+}
+
+/// Where the command's stdin, stdout and stderr go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stdio {
+	/// Wherever the job's own go, which is the log file.
+	Job,
+	/// The client's, sent along with the `JobSpec` as three descriptors.
+	Client,
 }
 
 impl JobSpec {
@@ -49,7 +59,8 @@ impl JobSpec {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Report {
-	Started,
+	/// Carries the supervisor's process ID, which the client sends signals on to.
+	Started(i32),
 	/// The command never ran.
 	Failed(String),
 	/// The command has exited, and what it left behind has been dealt with.

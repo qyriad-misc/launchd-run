@@ -4,9 +4,10 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::process::{self, Child, Command, ExitCode, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use libc::{
 };
 
 use crate::launchd;
-use crate::protocol::{self, JobSpec, Outcome, Report};
+use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
 use crate::sys::{self, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
@@ -43,8 +44,8 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		Ok(uid) => return Err(format!("refusing a job for {service} from user {uid}")),
 		Err(e) => return Err(format!("cannot tell who is offering a job for {service}: {e}")),
 	}
-	let spec = match protocol::receive::<JobSpec>(&client) {
-		Ok((spec, _)) => spec,
+	let (spec, descriptors) = match protocol::receive::<JobSpec>(&client) {
+		Ok(received) => received,
 		Err(e) => {
 			// The client went away before telling us what to do, so nobody wants this job.
 			if let Err(cleanup) = launchd::bootout(service) {
@@ -55,7 +56,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	};
 
 	let started = Instant::now();
-	let child = match spawn(&spec) {
+	let child = match spawn(&spec, descriptors) {
 		Ok(child) => child,
 		Err(message) => {
 			// Unloaded first, so that if that fails too it can be said along with the rest.
@@ -68,7 +69,7 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 			return Ok(ExitCode::FAILURE);
 		},
 	};
-	let _ = protocol::send(&client, &Report::Started, &[]);
+	let _ = protocol::send(&client, &Report::Started(process::id() as pid_t), &[]);
 
 	let outcome = wait(&child, &spec, &signals, started)?;
 	let status = outcome.status();
@@ -87,7 +88,9 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	Ok(exit_like(status))
 }
 
-fn spawn(spec: &JobSpec) -> Result<Child, String> {
+/// Takes the client's descriptors by value, so that our copies are closed once the command
+/// has them. Holding on to them would keep the far end of a pipeline from seeing EOF.
+fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 	let program = spec.program.display();
 	let directory = spec.working_directory.display();
 
@@ -98,20 +101,27 @@ fn spawn(spec: &JobSpec) -> Result<Child, String> {
 	sys::check_access(&spec.working_directory, libc::X_OK)
 		.map_err(|e| format!("cannot enter working directory {directory}: {e}"))?;
 
-	Command::new(&spec.program)
+	let mut command = Command::new(&spec.program);
+	command
 		.arg0(&spec.argv0)
 		.args(&spec.arguments)
 		.envs(spec.environment.iter().map(|(name, value)| (name, value)))
-		.current_dir(&spec.working_directory)
-		.spawn()
-		.map_err(|e| {
-			// It was there when the client looked, so what's missing is something it needs.
-			let hint = match e.kind() == io::ErrorKind::NotFound && spec.program.exists() {
-				true => " (is the interpreter on its #! line there?)",
-				false => "",
-			};
-			format!("cannot run {program}: {e}{hint}")
-		})
+		.current_dir(&spec.working_directory);
+
+	if spec.stdio == Stdio::Client {
+		let [stdin, stdout, stderr] = <[OwnedFd; 3]>::try_from(descriptors)
+			.map_err(|received| format!("expected 3 descriptors, got {}", received.len()))?;
+		command.stdin(stdin).stdout(stdout).stderr(stderr);
+	}
+
+	command.spawn().map_err(|e| {
+		// It was there when the client looked, so what's missing is something it needs.
+		let hint = match e.kind() == io::ErrorKind::NotFound && spec.program.exists() {
+			true => " (is the interpreter on its #! line there?)",
+			false => "",
+		};
+		format!("cannot run {program}: {e}{hint}")
+	})
 }
 
 /// Waits for the command to exit, passing our signals on, then cleans up after it.

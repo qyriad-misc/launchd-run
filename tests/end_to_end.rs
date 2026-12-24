@@ -3,9 +3,10 @@
 //!     cargo test -- --include-ignored
 
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -306,7 +307,7 @@ fn stopping_a_waited_on_unit_is_reported_cleanly() {
 
 	let waiting = unit
 		.command(&["--wait", "sh", "-c", "echo up; exec sleep 60"])
-		.stderr(std::process::Stdio::piped())
+		.stderr(Stdio::piped())
 		.spawn()
 		.unwrap();
 	wait_until("the command is up", || unit.log() == "up\n");
@@ -314,6 +315,8 @@ fn stopping_a_waited_on_unit_is_reported_cleanly() {
 
 	let output = waiting.wait_with_output().unwrap();
 	assert_eq!(output.status.code(), Some(128 + 15), "{}", stderr(&output));
+	// It was unloaded, so there's nothing to tell the user to remove.
+	assert!(!stderr(&output).contains("still loaded"), "{}", stderr(&output));
 	wait_until("the unit unloads", || !unit.is_loaded());
 	// The supervisor's own complaints would land here too.
 	assert_eq!(unit.log(), "up\n");
@@ -341,6 +344,134 @@ fn interrupting_wait_leaves_no_temporary_files() {
 	// Only the waiting was interrupted.
 	assert!(unit.is_loaded());
 	fs::remove_dir(&temporary).unwrap();
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pipe_connects_all_three_streams() {
+	let unit = Unit::new("pipe");
+
+	let mut child = unit
+		.command(&["--pipe", "--quiet", "sh", "-c", "read line; echo \"out: $line\"; echo err >&2"])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+	let output = child.wait_with_output().unwrap();
+
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "out: hello\n");
+	assert_eq!(stderr(&output), "err\n");
+	// Nothing went wrong, so there's no log to keep.
+	assert!(!unit.log_path().exists());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pipe_delivers_sigpipe_in_a_pipeline() {
+	let unit = Unit::new("sigpipe");
+
+	let script = format!(r#"'{BIN}' --unit {} --collect --pipe --quiet yes | head -n 1"#, unit.name);
+	let output = Command::new("/bin/sh").args(["-c", &script]).env("HOME", &unit.home).output().unwrap();
+
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "y\n");
+	assert_eq!(stderr(&output), "");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn signals_to_an_attached_client_reach_the_whole_command() {
+	let unit = Unit::new("forward");
+
+	// The shell outlives its own SIGINT unless its child dies of one too. Some shells
+	// become their last command instead of waiting for it, so `sleep` isn't the last.
+	let mut client = unit
+		.command(&["--pipe", "--quiet", "--collect", "/bin/sh", "-c", "echo up; sleep 60; :"])
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut up = [0; 3];
+	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+
+	let pid = client.id().to_string();
+	assert!(Command::new("/bin/kill").args(["-INT", &pid]).status().unwrap().success());
+	let status = client.wait().unwrap();
+
+	assert_eq!(status.code(), Some(128 + 2));
+	wait_until("the unit unloads", || !unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn signals_that_were_ignored_stay_ignored() {
+	let unit = Unit::new("ignored");
+
+	let mut command = unit.command(&["--pipe", "--quiet", "--collect", "sh", "-c", "echo up; sleep 1; echo done"]);
+	command.stdout(Stdio::piped());
+	// As `nohup` does for SIGHUP, and shells do for SIGINT in the background.
+	unsafe {
+		command.pre_exec(|| {
+			libc::signal(libc::SIGINT, libc::SIG_IGN);
+			Ok(())
+		});
+	}
+	let mut client = command.spawn().unwrap();
+	let mut up = [0; 3];
+	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+	signal(&client, "-INT");
+
+	let output = client.wait_with_output().unwrap();
+	assert_eq!(output.status.code(), Some(0));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn user_signals_to_an_attached_client_reach_the_command() {
+	let unit = Unit::new("usr1");
+
+	let mut client = unit
+		.command(&["--pipe", "--quiet", "--collect", "sh", "-c"])
+		.arg(r#"trap "echo got it; exit 0" USR1; echo up; sleep 60 & wait"#)
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut up = [0; 3];
+	client.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+	signal(&client, "-USR1");
+
+	let output = client.wait_with_output().unwrap();
+	assert_eq!(output.status.code(), Some(0));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "got it\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn interrupting_at_any_point_leaves_nothing_loaded() {
+	let unit = Unit::new("startup");
+
+	for delay in [0, 3, 6, 10, 15, 20, 30, 45, 70, 120] {
+		let mut client = unit.command(&["--pipe", "--quiet", "--collect", "sleep", "60"]).spawn().unwrap();
+		sleep(Duration::from_millis(delay));
+		signal(&client, "-INT");
+
+		let status = wait_for_exit(&mut client);
+		assert!(status.signal() == Some(2) || status.code() == Some(130), "after {delay}ms: {status}");
+		wait_until(&format!("nothing is loaded after {delay}ms"), || !unit.is_loaded());
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn failed_units_left_loaded_are_pointed_out() {
+	let unit = Unit::new("hint");
+
+	let output = unit.run(&["--pipe", "false"]);
+
+	assert_eq!(output.status.code(), Some(1));
+	assert!(stderr(&output).contains("still loaded"), "{}", stderr(&output));
 }
 
 #[test]
