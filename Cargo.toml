@@ -3,6 +3,7 @@ name = "launchd-run"
 version = "0.1.0"
 edition = "2024"
 description = "Run a command as a transient launchd job, like systemd-run"
+license = "EUPL-1.2"
 repository = "https://github.com/qyriad-misc/launchd-run"
 
 [dependencies]

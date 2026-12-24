@@ -118,3 +118,7 @@ The end-to-end tests load real jobs into your login session, so they're ignored 
 ```bash
 cargo test -- --include-ignored
 ```
+
+## License
+
+Licensed under the [EUPL](LICENSE).

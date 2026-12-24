@@ -93,6 +93,7 @@ in {
 		homepage = "https://github.com/qyriad-misc/launchd-run";
 		description = cargoPackage.description;
 		maintainers = with lib.maintainers; [ qyriad ];
+		license = with lib.licenses; [ eupl12 ];
 		sourceProvenance = with lib.sourceTypes; [ fromSource ];
 		platforms = lib.platforms.darwin;
 		mainProgram = "launchd-run";
