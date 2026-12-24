@@ -1,0 +1,371 @@
+//! The `launchd-run` the user runs: defines a job, loads it, and hands the supervisor
+//! inside it the command to run.
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use libc::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, c_int};
+
+use crate::cli::Cli;
+use crate::launchd::{self, Domain};
+use crate::plist::{self, Dictionary, Value};
+use crate::protocol::{self, JobSpec, Report};
+use crate::sys::{self, Signals};
+use crate::supervisor;
+
+/// How long launchd gets to start the supervisor. This is for jobs that are never going
+/// to connect, so it's generous: a busy machine can take a long while to get to one.
+/// It's also systemd's default for starting a unit.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// launchd's own default for `ExitTimeOut`, as of macOS 27.
+const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The supervisor has to get its SIGKILLs in before launchd kills the supervisor itself.
+const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
+
+/// The size of `sockaddr_un.sun_path` on Darwin, including the terminating NUL.
+const SOCKET_PATH_LIMIT: usize = 104;
+
+pub fn main(cli: Cli) -> Result<ExitCode, String> {
+	let domain = Domain::detect(cli.user, cli.system)?;
+	let unit = match &cli.unit {
+		Some(unit) => validate_unit_name(unit)?.to_string(),
+		None => format!("launchd-run.r{:08x}", sys::random_u32()),
+	};
+	let service = domain.service(&unit);
+
+	if launchd::is_loaded(&service)? {
+		return Err(format!("unit {unit} already exists; remove it with: launchctl bootout {service}"));
+	}
+
+	let spec = job_spec(&cli, domain)?;
+	let log = log_path(domain, &unit)?;
+	// Until the command starts, a signal cancels it.
+	let signals = Signals::catch_unless_ignored(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
+		.map_err(|e| format!("cannot set up signal handling: {e}"))?;
+
+	let rendezvous = Rendezvous::create()?;
+	let plist_path = rendezvous.directory.0.join("job.plist");
+	let plist = job_plist(domain, &unit, &log, &rendezvous.socket_path, &spec)?;
+	// launchd refuses a plist others can write, which the umask might otherwise allow.
+	OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o600)
+		.open(&plist_path)
+		.and_then(|mut file| file.write_all(plist.as_bytes()))
+		.map_err(|e| format!("cannot write {}: {e}", plist_path.display()))?;
+
+	launchd::bootstrap(domain, &plist_path)?;
+	let accepted = rendezvous.accept(&signals).map_err(|e| {
+		// Don't leave behind a job that nobody is going to talk to.
+		let mut message = format!("launchd loaded {service} but it never connected: {e}");
+		if let Err(e) = launchd::bootout(&service) {
+			message += &format!("\nand it couldn't be unloaded: {e}");
+		}
+		if fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
+			message += &format!("\nsee {}", log.display());
+		}
+		message
+	})?;
+	// Nothing needs it from here on, and we may not get the chance to clean up later.
+	drop(rendezvous);
+	let supervisor = match accepted {
+		Accepted::Supervisor(supervisor) => supervisor,
+		Accepted::Signal(signal) => {
+			launchd::bootout(&service)?;
+			sys::die_by_signal(signal);
+			return Ok(ExitCode::from(128 + signal as u8));
+		},
+	};
+
+	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", log.display());
+	protocol::send(&supervisor, &spec, &[]).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
+	let (report, _) = protocol::receive::<Report>(&supervisor).map_err(lost)?;
+
+	match report {
+		Report::Started => {},
+		Report::Failed(message) => {
+			// The supervisor unloads the job itself; wait for it to be gone.
+			let _ = protocol::receive::<Report>(&supervisor);
+			launchd::wait_until_unloaded(&service);
+			return Err(message);
+		},
+	}
+
+	if !cli.quiet {
+		note!("Running as unit: {unit} ({service})");
+		note!("Logs: {}", log.display());
+	}
+	// Too late to cancel now.
+	if let Some(&signal) = signals.release().first() {
+		sys::die_by_signal(signal);
+	}
+	Ok(ExitCode::SUCCESS)
+}
+
+fn validate_unit_name(unit: &str) -> Result<&str, String> {
+	let bad = |c: char| c == '/' || c.is_whitespace() || c.is_control();
+	if unit.is_empty() || unit.starts_with('.') || unit.contains(bad) {
+		return Err(format!(
+			"invalid unit name {unit:?}: it can't be empty, start with '.', or contain '/' or whitespace"
+		));
+	}
+	Ok(unit)
+}
+
+fn current_directory() -> Result<PathBuf, String> {
+	env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))
+}
+
+fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
+	let working_directory = if cli.same_dir {
+		current_directory()?
+	} else if let Some(directory) = &cli.working_directory {
+		current_directory()?.join(directory)
+	} else if domain == Domain::System {
+		PathBuf::from("/")
+	} else {
+		home_directory()?
+	};
+
+	// clap guarantees at least one element.
+	let (command, arguments) = cli.command.split_first().ok_or("no command given")?;
+	let program = resolve_program(command, &current_directory()?, env::var_os("PATH").as_deref())?;
+
+	Ok(JobSpec {
+		program,
+		argv0: command.clone(),
+		arguments: arguments.to_vec(),
+		environment: cli.setenv.iter().map(|s| environment_assignment(s)).collect::<Result<_, _>>()?,
+		working_directory,
+		remove_on_success: !cli.remain_after_exit,
+		remove_on_failure: cli.collect,
+		stop_timeout: DEFAULT_STOP_TIMEOUT,
+		abandon_process_group: false,
+	})
+}
+
+/// Finds the command the way the shell would, here rather than in the job, whose `PATH`
+/// is only `/usr/bin:/bin:/usr/sbin:/sbin`.
+fn resolve_program(command: &OsStr, current_directory: &Path, search_path: Option<&OsStr>) -> Result<PathBuf, String> {
+	let shown = command.to_string_lossy();
+
+	if command.as_bytes().contains(&b'/') {
+		let program = current_directory.join(command);
+		return match sys::is_executable(&program) {
+			true => Ok(program),
+			false => Err(format!("{shown} is not an executable file")),
+		};
+	}
+
+	search_path
+		.into_iter()
+		.flat_map(env::split_paths)
+		.map(|directory| current_directory.join(directory).join(command))
+		.find(|candidate| sys::is_executable(candidate))
+		.ok_or_else(|| format!("command not found in PATH: {shown}"))
+}
+
+/// Parses `NAME=VALUE`, or `NAME` to pass on the value from our own environment.
+fn environment_assignment(assignment: &OsStr) -> Result<(OsString, OsString), String> {
+	let bytes = assignment.as_bytes();
+	let shown = assignment.to_string_lossy();
+
+	let (name, value) = match bytes.iter().position(|&b| b == b'=') {
+		Some(equals) => (&bytes[..equals], Some(OsString::from_vec(bytes[equals + 1..].to_vec()))),
+		None => (bytes, None),
+	};
+	if name.is_empty() {
+		return Err(format!("-E {shown}: the variable name is empty"));
+	}
+
+	let name = OsString::from_vec(name.to_vec());
+	let value = match value.or_else(|| env::var_os(&name)) {
+		Some(value) => value,
+		None => return Err(format!("-E {shown}: {shown} is not set here (use -E {shown}= to set it empty)")),
+	};
+	Ok((name, value))
+}
+
+fn home_directory() -> Result<PathBuf, String> {
+	env::var_os("HOME")
+		.map(PathBuf::from)
+		.filter(|home| home.is_absolute())
+		.ok_or_else(|| "HOME is not set to an absolute path".to_string())
+}
+
+/// Where a unit's output goes when it isn't connected to us; launchd has no journal.
+fn log_path(domain: Domain, unit: &str) -> Result<PathBuf, String> {
+	let library = match domain {
+		Domain::System => PathBuf::from("/Library"),
+		Domain::Gui(_) | Domain::User(_) => home_directory()?.join("Library"),
+	};
+	let directory = library.join("Logs/launchd-run");
+	fs::create_dir_all(&directory).map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
+	Ok(directory.join(format!("{unit}.log")))
+}
+
+fn job_plist(domain: Domain, unit: &str, log: &Path, socket: &Path, spec: &JobSpec) -> Result<String, String> {
+	let text = |path: &Path| match path.to_str() {
+		Some(path) if plist::is_representable(path) => Ok(Value::from(path)),
+		_ => Err(format!("launchd can't be given this path, as it isn't plain UTF-8: {}", path.display())),
+	};
+
+	// Canonicalized, so the job keeps working if a symlink (say, a Nix profile) moves.
+	let executable = env::current_exe()
+		.and_then(fs::canonicalize)
+		.map_err(|e| format!("cannot find our own executable: {e}"))?;
+
+	let mut job = Dictionary::new();
+	job.insert("Label".to_string(), unit.into());
+	job.insert("ProgramArguments".to_string(), Value::Array(vec![
+		text(&executable)?,
+		supervisor::SUBCOMMAND.into(),
+		text(socket)?,
+		domain.service(unit).into(),
+	]));
+	job.insert("RunAtLoad".to_string(), true.into());
+	job.insert("StandardOutPath".to_string(), text(log)?);
+	job.insert("StandardErrorPath".to_string(), text(log)?);
+
+	let exit_timeout = (spec.stop_timeout + STOP_TIMEOUT_MARGIN).as_secs();
+	job.insert("ExitTimeOut".to_string(), Value::Integer(exit_timeout as i64));
+
+	if let Some(session_type) = domain.session_type() {
+		job.insert("LimitLoadToSessionType".to_string(), session_type.into());
+	}
+
+	Ok(plist::document(&job))
+}
+
+/// What ended the wait for the supervisor to start.
+#[derive(Debug)]
+enum Accepted {
+	Supervisor(UnixStream),
+	Signal(c_int),
+}
+
+/// A private directory holding the job's plist and the socket its supervisor connects to.
+/// launchd has read the plist by the time we're done, so it all gets removed.
+#[derive(Debug)]
+struct Rendezvous {
+	directory: TemporaryDirectory,
+	socket_path: PathBuf,
+	listener: UnixListener,
+}
+
+impl Rendezvous {
+	fn create() -> Result<Self, String> {
+		let name = format!("launchd-run.{:08x}", sys::random_u32());
+		// Root mustn't use a TMPDIR someone else owns: they could swap our directory
+		// for one of theirs. /tmp is sticky, so there they can't.
+		let temporary = match sys::effective_uid() {
+			0 => PathBuf::from("/tmp"),
+			// The job starts somewhere else, so a relative TMPDIR needs resolving here.
+			_ => current_directory()?.join(env::temp_dir()),
+		};
+		let mut directory = temporary.join(&name);
+		if directory.join("s").as_os_str().len() >= SOCKET_PATH_LIMIT {
+			directory = Path::new("/tmp").join(&name);
+		}
+
+		DirBuilder::new()
+			.mode(0o700)
+			.create(&directory)
+			.map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
+		// From here on, giving up also removes it.
+		let directory = TemporaryDirectory(directory);
+
+		// The umask may have taken away some of our own access, here and on the socket,
+		// which can't be connected to without write permission.
+		let allow_ourselves = |path: &Path, mode| {
+			fs::set_permissions(path, Permissions::from_mode(mode))
+				.map_err(|e| format!("cannot set up {}: {e}", path.display()))
+		};
+		allow_ourselves(&directory.0, 0o700)?;
+
+		let socket_path = directory.0.join("s");
+		let listener = UnixListener::bind(&socket_path)
+			.map_err(|e| format!("cannot listen on {}: {e}", socket_path.display()))?;
+		allow_ourselves(&socket_path, 0o600)?;
+
+		Ok(Self { directory, socket_path, listener })
+	}
+
+	fn accept(&self, signals: &Signals) -> io::Result<Accepted> {
+		let deadline = Instant::now() + STARTUP_TIMEOUT;
+		loop {
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() {
+				return Err(io::ErrorKind::TimedOut.into());
+			}
+			let watched = [self.listener.as_raw_fd(), signals.descriptor()];
+			let ready = sys::wait_readable(&watched, Some(remaining))?;
+
+			if let Some(&signal) = signals.drain().first() {
+				return Ok(Accepted::Signal(signal));
+			}
+			if ready[0] {
+				let (socket, _) = self.listener.accept()?;
+				// We're about to send it our environment.
+				if sys::peer_uid(&socket)? != sys::effective_uid() {
+					return Err(io::Error::other("someone else connected to our socket"));
+				}
+				return Ok(Accepted::Supervisor(socket));
+			}
+		}
+	}
+}
+
+/// Removed, along with what's in it, when dropped.
+#[derive(Debug)]
+struct TemporaryDirectory(PathBuf);
+
+impl Drop for TemporaryDirectory {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.0);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rejects_unit_names_that_cannot_be_both_a_label_and_a_file_name() {
+		for name in ["", ".hidden", "a/b", "two words", "bell\x07"] {
+			assert!(validate_unit_name(name).is_err(), "{name:?}");
+		}
+		assert_eq!(validate_unit_name("com.example.backup-1"), Ok("com.example.backup-1"));
+	}
+
+	#[test]
+	fn resolves_from_the_callers_path() {
+		let here = Path::new("/");
+		let search = Some(OsStr::new("/nonexistent:/bin"));
+
+		assert_eq!(resolve_program("ls".as_ref(), here, search), Ok(PathBuf::from("/bin/ls")));
+		assert_eq!(resolve_program("bin/ls".as_ref(), here, None), Ok(PathBuf::from("/bin/ls")));
+		assert!(resolve_program("no-such-command".as_ref(), here, search).is_err());
+		assert!(resolve_program("/etc/hosts".as_ref(), here, search).is_err());
+	}
+
+	#[test]
+	fn splits_environment_assignments_at_the_first_equals() {
+		let parsed = environment_assignment("A=b=c".as_ref());
+		assert_eq!(parsed, Ok((OsString::from("A"), OsString::from("b=c"))));
+		assert!(environment_assignment("=b".as_ref()).is_err());
+		assert!(environment_assignment("LAUNCHD_RUN_SURELY_UNSET".as_ref()).is_err());
+	}
+}
