@@ -5,7 +5,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -65,17 +65,15 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 	let signals = Signals::catch_unless_ignored(&caught).map_err(|e| format!("cannot set up signal handling: {e}"))?;
 
-	let (mut terminal, its_end) = match spec.stdio {
+	// With what the supervisor needs for the command's side, and the end of a new terminal,
+	// which is only ours to hold until the supervisor has it.
+	let (mut attachment, descriptors, its_end) = match spec.stdio {
+		StdioTarget::Log => (Attachment::Detached, Vec::new(), None),
+		StdioTarget::Client => (Attachment::OurStdio, vec![0, 1, 2], None),
 		StdioTarget::Terminal => {
 			let (terminal, its_end) = tty::open().map_err(|e| format!("cannot create a terminal: {e}"))?;
-			(Some(terminal), Some(its_end))
+			(Attachment::Terminal(terminal), vec![its_end.as_raw_fd()], Some(its_end))
 		},
-		StdioTarget::Log | StdioTarget::Client => (None, None),
-	};
-	let descriptors: Vec<RawFd> = match &its_end {
-		Some(its_end) => vec![its_end.as_raw_fd()],
-		None if spec.stdio == StdioTarget::Client => vec![0, 1, 2],
-		None => Vec::new(),
 	};
 	let log = match properties.job.get("StandardOutPath") {
 		Some(Value::String(path)) => PathBuf::from(path),
@@ -150,26 +148,27 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 
 	if !cli.quiet {
 		note!("Running as unit: {unit} ({service})");
-		if spec.stdio == StdioTarget::Log {
+		if matches!(attachment, Attachment::Detached) {
 			note!("{logs}");
-		}
-	}
-
-	let mut signals = Some(signals);
-	if spec.stdio == StdioTarget::Log {
-		// From here on, interrupting us only means no longer waiting.
-		if let Some(&signal) = signals.take().map(Signals::release).unwrap_or_default().first() {
-			sys::die_by_signal(signal);
-		}
-		if !cli.wait {
-			return Ok(ExitCode::SUCCESS);
 		}
 	}
 
 	// Set if the command's input ended early because we couldn't read ours.
 	let mut input_error = None;
-	match (&mut terminal, &signals) {
-		(Some(terminal), Some(signals)) => match terminal.relay(signals, &supervisor, supervisor_pid) {
+	match &mut attachment {
+		Attachment::Detached => {
+			// From here on, interrupting us only means no longer waiting.
+			if let Some(&signal) = signals.release().first() {
+				sys::die_by_signal(signal);
+			}
+			if !cli.wait {
+				return Ok(ExitCode::SUCCESS);
+			}
+		},
+		Attachment::OurStdio => {
+			forward_signals_until_readable(&signals, &supervisor, supervisor_pid).map_err(lost)?;
+		},
+		Attachment::Terminal(terminal) => match terminal.relay(&signals, &supervisor, supervisor_pid) {
 			// Our output went away; leaving hangs up the command's terminal.
 			Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(ExitCode::from(128 + SIGPIPE as u8)),
 			Err(e) => return Err(format!("cannot relay the terminal: {e}")),
@@ -179,10 +178,6 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 			},
 			Ok(tty::Relayed::Finished { input_error: error }) => input_error = error,
 		},
-		(None, Some(signals)) => {
-			forward_signals_until_readable(signals, &supervisor, supervisor_pid).map_err(lost)?;
-		},
-		(_, None) => {},
 	}
 	let (FinishReport { outcome, cleanup_error }, _) = protocol::receive(&supervisor).map_err(lost)?;
 	wait_for_hangup(&supervisor);
@@ -191,7 +186,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 
 	// The job's own log only has something in it if the supervisor had trouble.
-	if spec.stdio != StdioTarget::Log && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
+	if !matches!(attachment, Attachment::Detached) && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
 		let _ = fs::remove_file(&log);
 	}
 
@@ -501,6 +496,17 @@ fn job_plist(
 	job.extend(properties.job.clone());
 
 	Ok(plist::document(&job))
+}
+
+/// How we're connected to the command while it runs.
+#[derive(Debug)]
+enum Attachment {
+	/// Not at all: its streams go to the log.
+	Detached,
+	/// It has our stdin, stdout and stderr.
+	OurStdio,
+	/// It has a terminal of its own, which we relay to and from ours.
+	Terminal(tty::Terminal),
 }
 
 /// What ended the wait for the supervisor to start.
