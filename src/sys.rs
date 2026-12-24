@@ -160,6 +160,14 @@ pub fn die_by_signal(signal: c_int) {
 	}
 }
 
+/// Reaps `pid` if it has exited, returning its wait status and resource usage.
+pub fn try_wait(pid: pid_t) -> io::Result<Option<(c_int, libc::rusage)>> {
+	let mut status = 0;
+	let mut usage: libc::rusage = unsafe { mem::zeroed() };
+	let reaped = retry(|| unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) })?;
+	Ok((reaped == pid).then_some((status, usage)))
+}
+
 /// Every process in `group` other than this one.
 pub fn others_in_group(group: pid_t) -> Vec<pid_t> {
 	// The return value's unit differs between libproc versions, so find the entries by

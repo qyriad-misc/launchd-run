@@ -16,7 +16,7 @@ use libc::{
 };
 
 use crate::launchd;
-use crate::protocol::{self, JobSpec, Report};
+use crate::protocol::{self, JobSpec, Outcome, Report};
 use crate::sys::{self, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
@@ -54,7 +54,8 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		},
 	};
 
-	let mut child = match spawn(&spec) {
+	let started = Instant::now();
+	let child = match spawn(&spec) {
 		Ok(child) => child,
 		Err(message) => {
 			// Unloaded first, so that if that fails too it can be said along with the rest.
@@ -69,16 +70,18 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	};
 	let _ = protocol::send(&client, &Report::Started, &[]);
 
-	let status = wait(&mut child, &spec, &signals)?;
+	let outcome = wait(&child, &spec, &signals, started)?;
+	let status = outcome.status();
 
-	let remove = match status.success() {
-		true => spec.remove_on_success,
-		false => spec.remove_on_failure,
-	};
-	if remove {
-		// launchd sends us SIGTERM while doing this, which we've already arranged to survive.
-		launchd::bootout(service)?;
+	let remove = spec.removes_after(status);
+	// launchd sends us SIGTERM while doing this, which we've already arranged to survive.
+	let cleanup_error = remove.then(|| launchd::bootout(service).err()).flatten();
+	// The command's fate gets reported either way.
+	if let Some(error) = &cleanup_error {
+		eprintln!("launchd-run: {error}");
 	}
+	// The client may well have left by now.
+	let _ = protocol::send(&client, &Report::Exited { outcome, cleanup_error }, &[]);
 
 	// If the unit stays loaded, how we exit is what `launchctl print` will show.
 	Ok(exit_like(status))
@@ -115,15 +118,17 @@ fn spawn(spec: &JobSpec) -> Result<Child, String> {
 ///
 /// The command shares our process group, so that even if we're killed outright,
 /// launchd still sends it a SIGTERM.
-fn wait(child: &mut Child, spec: &JobSpec, signals: &Signals) -> Result<ExitStatus, String> {
+fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> Result<Outcome, String> {
+	// wait4 instead of `Child::wait`, which can't report resource usage.
+	let pid = child.id() as pid_t;
 	let group = sys::process_group();
 	// Set once we've been asked to stop: when everything has to be gone by.
 	let mut stop_by: Option<Instant> = None;
 	let mut killed = false;
 
-	let status = loop {
-		if let Some(status) = child.try_wait().map_err(|e| format!("cannot wait for the command: {e}"))? {
-			break status;
+	let (wait_status, usage) = loop {
+		if let Some(exited) = sys::try_wait(pid).map_err(|e| format!("cannot wait for the command: {e}"))? {
+			break exited;
 		}
 
 		let timeout = stop_by.filter(|_| !killed).map(|at| at.saturating_duration_since(Instant::now()));
@@ -149,6 +154,7 @@ fn wait(child: &mut Child, spec: &JobSpec, signals: &Signals) -> Result<ExitStat
 		}
 	};
 
+	let runtime = started.elapsed();
 	if !spec.abandon_process_group {
 		// A stop that's under way keeps its deadline: launchd is counting from when it
 		// asked, and kills us soon after.
@@ -156,7 +162,14 @@ fn wait(child: &mut Child, spec: &JobSpec, signals: &Signals) -> Result<ExitStat
 		terminate_leftovers(group, kill_at);
 	}
 
-	Ok(status)
+	let time = |spent: libc::timeval| Duration::new(spent.tv_sec as u64, spent.tv_usec as u32 * 1000);
+	Ok(Outcome {
+		wait_status,
+		runtime,
+		cpu_time: time(usage.ru_utime) + time(usage.ru_stime),
+		// Darwin reports this in bytes, unlike Linux's kibibytes.
+		peak_memory: usage.ru_maxrss as u64,
+	})
 }
 
 /// What systemd does with the rest of a unit's cgroup once the main process is gone.

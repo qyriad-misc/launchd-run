@@ -3,9 +3,9 @@
 //!     cargo test -- --include-ignored
 
 use std::fs;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,24 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
 
 fn is_running(pid: &str) -> bool {
 	Command::new("/bin/kill").args(["-0", pid]).output().unwrap().status.success()
+}
+
+#[track_caller]
+fn wait_for_exit(child: &mut Child) -> ExitStatus {
+	let deadline = Instant::now() + Duration::from_secs(20);
+	loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			return status;
+		}
+		assert!(Instant::now() < deadline, "timed out waiting for launchd-run to exit");
+		sleep(Duration::from_millis(50));
+	}
+}
+
+#[track_caller]
+fn signal(child: &Child, name: &str) {
+	let status = Command::new("/bin/kill").args([name, &child.id().to_string()]).status().unwrap();
+	assert!(status.success());
 }
 
 fn stderr(output: &Output) -> String {
@@ -246,6 +264,83 @@ fn unusual_umasks_are_fine() {
 		assert!(output.status.success(), "umask {mask:o}: {}", stderr(&output));
 		wait_until("the unit unloads", || !unit.is_loaded());
 	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn wait_passes_on_the_exit_status() {
+	let unit = Unit::new("wait");
+
+	let output = unit.run(&["--wait", "sh", "-c", "exit 7"]);
+	assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+	assert!(stderr(&output).contains("Finished with result: exit-code"), "{}", stderr(&output));
+	assert!(stderr(&output).contains("Main process terminated with: status=7"), "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn wait_reports_signals_as_a_shell_would() {
+	let unit = Unit::new("signal");
+
+	let output = unit.run(&["--wait", "--collect", "sh", "-c", "kill -TERM $$"]);
+	assert_eq!(output.status.code(), Some(128 + 15), "{}", stderr(&output));
+	assert!(stderr(&output).contains("Main process terminated with: signal=15"), "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn unit_name_is_free_again_as_soon_as_wait_returns() {
+	let unit = Unit::new("reuse");
+
+	for _ in 0..10 {
+		let output = unit.run(&["--wait", "--quiet", "true"]);
+		assert!(output.status.success(), "{}", stderr(&output));
+		assert_eq!(stderr(&output), "");
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn stopping_a_waited_on_unit_is_reported_cleanly() {
+	let unit = Unit::new("stopwait");
+
+	let waiting = unit
+		.command(&["--wait", "sh", "-c", "echo up; exec sleep 60"])
+		.stderr(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	wait_until("the command is up", || unit.log() == "up\n");
+	launchctl(&["bootout", &unit.service()]);
+
+	let output = waiting.wait_with_output().unwrap();
+	assert_eq!(output.status.code(), Some(128 + 15), "{}", stderr(&output));
+	wait_until("the unit unloads", || !unit.is_loaded());
+	// The supervisor's own complaints would land here too.
+	assert_eq!(unit.log(), "up\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn interrupting_wait_leaves_no_temporary_files() {
+	let unit = Unit::new("tmpdir");
+	// Short enough for a socket path, or we'd fall back to /tmp and test nothing.
+	let temporary = PathBuf::from(format!("/tmp/lr-test.{}", std::process::id()));
+	fs::create_dir_all(&temporary).unwrap();
+	let entries = || fs::read_dir(&temporary).unwrap().count();
+
+	let mut client = unit
+		.command(&["--wait", "--quiet", "sh", "-c", "echo up; exec sleep 60"])
+		.env("TMPDIR", &temporary)
+		.spawn()
+		.unwrap();
+	wait_until("the command is up", || unit.log() == "up\n");
+	signal(&client, "-INT");
+
+	assert_eq!(wait_for_exit(&mut client).signal(), Some(2));
+	assert_eq!(entries(), 0);
+	// Only the waiting was interrupted.
+	assert!(unit.is_loaded());
+	fs::remove_dir(&temporary).unwrap();
 }
 
 #[test]

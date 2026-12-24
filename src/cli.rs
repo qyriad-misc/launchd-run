@@ -11,6 +11,10 @@ pub struct Cli {
 	#[arg(short, long, value_name = "NAME")]
 	pub unit: Option<String>,
 
+	/// Wait for the command to finish, and exit with its status
+	#[arg(long)]
+	pub wait: bool,
+
 	/// Don't print informational messages
 	#[arg(short, long)]
 	pub quiet: bool,
@@ -20,7 +24,7 @@ pub struct Cli {
 	pub collect: bool,
 
 	/// Keep the unit loaded after the command exits successfully
-	#[arg(short, long)]
+	#[arg(short, long, conflicts_with = "wait")]
 	pub remain_after_exit: bool,
 
 	/// Set an environment variable; without =VALUE, pass on the current one

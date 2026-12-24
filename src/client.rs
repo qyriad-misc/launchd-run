@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use libc::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, c_int};
 use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
-use crate::protocol::{self, JobSpec, Report};
+use crate::protocol::{self, JobSpec, Outcome, Report};
 use crate::sys::{self, Signals};
 use crate::supervisor;
 
@@ -96,22 +97,76 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	match report {
 		Report::Started => {},
 		Report::Failed(message) => {
-			// The supervisor unloads the job itself; wait for it to be gone.
-			let _ = protocol::receive::<Report>(&supervisor);
+			wait_for_hangup(&supervisor);
 			launchd::wait_until_unloaded(&service);
 			return Err(message);
 		},
+		Report::Exited { .. } => return Err("the supervisor reported an exit before a start".to_string()),
 	}
 
 	if !cli.quiet {
 		note!("Running as unit: {unit} ({service})");
 		note!("Logs: {}", log.display());
 	}
-	// Too late to cancel now.
+	// From here on, interrupting us only means no longer waiting.
 	if let Some(&signal) = signals.release().first() {
 		sys::die_by_signal(signal);
 	}
-	Ok(ExitCode::SUCCESS)
+	if !cli.wait {
+		return Ok(ExitCode::SUCCESS);
+	}
+
+	let (outcome, cleanup_error) = match protocol::receive::<Report>(&supervisor).map_err(lost)? {
+		(Report::Exited { outcome, cleanup_error }, _) => (outcome, cleanup_error),
+		(report, _) => return Err(format!("unexpected report from the supervisor: {report:?}")),
+	};
+	wait_for_hangup(&supervisor);
+	if cleanup_error.is_none() && spec.removes_after(outcome.status()) {
+		launchd::wait_until_unloaded(&service);
+	}
+
+	if !cli.quiet {
+		let _ = io::stderr().write_all(summary(&outcome).as_bytes());
+	}
+	if let Some(error) = cleanup_error {
+		note!("launchd-run: the command finished, but its unit couldn't be removed: {error}");
+		note!("Remove it with: launchctl bootout {service}");
+	}
+	Ok(exit_code(&outcome))
+}
+
+/// Waits for the supervisor to exit, at which point launchd can unload the job.
+fn wait_for_hangup(supervisor: &UnixStream) {
+	// It has nothing more to say, so any result at all means it's gone.
+	let _ = protocol::receive::<Report>(supervisor);
+}
+
+/// Exits the way a shell would report the command's fate.
+fn exit_code(outcome: &Outcome) -> ExitCode {
+	let status = outcome.status();
+	let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+	ExitCode::from(code as u8)
+}
+
+/// The block `systemd-run --wait` prints, as far as we can know the same things.
+fn summary(outcome: &Outcome) -> String {
+	let status = outcome.status();
+	let (result, terminated) = match (status.code(), status.signal()) {
+		(Some(0), _) => ("success", "status=0".to_string()),
+		(Some(code), _) => ("exit-code", format!("status={code}")),
+		(None, signal) => ("signal", format!("signal={}", signal.unwrap_or(0))),
+	};
+
+	format!(
+		"Finished with result: {result}\n\
+		 Main process terminated with: {terminated}\n\
+		 Service runtime: {:.3}s\n\
+		 CPU time consumed: {:.3}s\n\
+		 Peak memory of largest process: {:.1}M\n",
+		outcome.runtime.as_secs_f64(),
+		outcome.cpu_time.as_secs_f64(),
+		outcome.peak_memory as f64 / f64::from(1 << 20),
+	)
 }
 
 fn validate_unit_name(unit: &str) -> Result<&str, String> {

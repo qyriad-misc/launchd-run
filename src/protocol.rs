@@ -7,7 +7,9 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -35,11 +37,44 @@ pub struct JobSpec {
 	pub abandon_process_group: bool,
 }
 
+impl JobSpec {
+	/// Whether the unit is to be unloaded once the command has exited like this.
+	pub fn removes_after(&self, status: ExitStatus) -> bool {
+		match status.success() {
+			true => self.remove_on_success,
+			false => self.remove_on_failure,
+		}
+	}
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Report {
 	Started,
 	/// The command never ran.
 	Failed(String),
+	/// The command has exited, and what it left behind has been dealt with.
+	Exited {
+		outcome: Outcome,
+		/// Why the unit couldn't be removed, if it was meant to be.
+		cleanup_error: Option<String>,
+	},
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Outcome {
+	/// As returned by wait(2); see `status`.
+	pub wait_status: i32,
+	pub runtime: Duration,
+	/// User and system time of the main process and the children it waited for.
+	pub cpu_time: Duration,
+	/// Peak resident size of the largest single one of those processes.
+	pub peak_memory: u64,
+}
+
+impl Outcome {
+	pub fn status(&self) -> ExitStatus {
+		ExitStatus::from_raw(self.wait_status)
+	}
 }
 
 pub fn send<T: Serialize>(mut socket: &UnixStream, message: &T, descriptors: &[RawFd]) -> io::Result<()> {
