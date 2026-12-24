@@ -242,7 +242,8 @@ pub struct Signals {
 }
 
 impl Signals {
-	/// Only call this once per process.
+	/// Panics if signals are already being caught: the handler has only one pipe to write
+	/// to, so a second `Signals` would take over from the first.
 	pub fn catch(signals: &[c_int]) -> io::Result<Self> {
 		let mut ends = [0; 2];
 		check(unsafe { libc::pipe(ends.as_mut_ptr()) })?;
@@ -250,7 +251,8 @@ impl Signals {
 			set_close_on_exec(end)?;
 			set_nonblocking(end)?;
 		}
-		SIGNAL_PIPE.store(ends[1], Ordering::Relaxed);
+		let previous = SIGNAL_PIPE.swap(ends[1], Ordering::Relaxed);
+		assert_eq!(previous, -1, "signals are already being caught");
 
 		for &signal in signals {
 			let mut action: libc::sigaction = unsafe { mem::zeroed() };
