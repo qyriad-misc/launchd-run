@@ -60,6 +60,10 @@ impl Unit {
 			let output = Command::new(program).arg(argument).output().unwrap();
 			String::from_utf8(output.stdout).unwrap().trim().to_string()
 		};
+		// As launchd-run itself chooses.
+		if unsafe { libc::geteuid() } == 0 {
+			return format!("system/{}", self.name);
+		}
 		let domain = match stdout("/bin/launchctl", "managername").as_str() {
 			"Aqua" => "gui",
 			_ => "user",
@@ -724,6 +728,39 @@ fn an_earlier_log_survives_an_attached_run() {
 	assert!(unit.run(&["--pipe", "--quiet", "true"]).status.success());
 
 	assert_eq!(unit.log(), "from before\n");
+}
+
+/// Needs root, so it's only built when asked for. The README has the command.
+#[cfg(feature = "system-tests")]
+#[test]
+#[ignore = "talks to the real launchd, as root"]
+fn works_in_the_system_domain() {
+	/// A file to be removed when dropped.
+	#[derive(Debug)]
+	struct Removed(PathBuf);
+
+	impl Drop for Removed {
+		fn drop(&mut self) {
+			let _ = fs::remove_file(&self.0);
+		}
+	}
+
+	assert_eq!(unsafe { libc::geteuid() }, 0, "this one has to be run as root");
+	let unit = Unit::new("system");
+	// Not under `HOME`, in this domain.
+	let log = Removed(PathBuf::from(format!("/Library/Logs/launchd-run/{}.log", unit.name)));
+
+	let output = unit.run(&["--wait", "sh", "-c", "id -u; pwd"]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert!(stderr(&output).contains(&format!("(system/{})", unit.name)), "{}", stderr(&output));
+	assert_eq!(fs::read_to_string(&log.0).unwrap(), "0\n/\n");
+	wait_until("the unit unloads", || !unit.is_loaded());
+
+	for (mode, expected) in [("--pipe", "0\n"), ("--pty", "0\r\n")] {
+		let output = unit.run(&[mode, "--quiet", "--collect", "id", "-u"]);
+		assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{mode}: {}", stderr(&output));
+		wait_until("the unit unloads", || !unit.is_loaded());
+	}
 }
 
 #[test]

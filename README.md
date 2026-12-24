@@ -119,6 +119,12 @@ The end-to-end tests load real jobs into your login session, so they're ignored 
 cargo test -- --include-ignored
 ```
 
+The test of the system domain needs root, so it's only built when asked for. This runs just the test binary under `sudo`, which leaves no root-owned files in `target/`:
+
+```bash
+cargo test --config 'target."cfg(all())".runner="sudo"' --features system-tests --test end_to_end -- --include-ignored system_domain
+```
+
 ## License
 
 Licensed under the [EUPL](LICENSE).
