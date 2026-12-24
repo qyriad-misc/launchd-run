@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use crate::client::PLIST_NAME;
 use crate::launchd;
-use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, Stdio};
+use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
 use crate::sys::{self, Members, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
@@ -235,12 +235,12 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 
 	let wrong_count = |received: Vec<OwnedFd>| format!("received {} descriptors", received.len());
 	match spec.stdio {
-		Stdio::Job => {},
-		Stdio::Client => {
+		StdioTarget::Log => {},
+		StdioTarget::Client => {
 			let [stdin, stdout, stderr] = <[OwnedFd; 3]>::try_from(descriptors).map_err(wrong_count)?;
 			command.stdin(stdin).stdout(stdout).stderr(stderr);
 		},
-		Stdio::Terminal => {
+		StdioTarget::Terminal => {
 			let [terminal] = <[OwnedFd; 1]>::try_from(descriptors).map_err(wrong_count)?;
 			let copy = || terminal.try_clone().map_err(|e| format!("cannot duplicate the terminal: {e}"));
 			command.stdin(copy()?).stdout(copy()?).stderr(terminal);
@@ -259,8 +259,8 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 	// wait4 instead of `Child::wait`, which can't report resource usage.
 	let pid = child.id() as pid_t;
 	let members = match spec.stdio {
-		Stdio::Terminal => Members::Session(pid),
-		Stdio::Job | Stdio::Client => Members::Group(sys::process_group()),
+		StdioTarget::Terminal => Members::Session(pid),
+		StdioTarget::Log | StdioTarget::Client => Members::Group(sys::process_group()),
 	};
 	// Set once we've been asked to stop: when everything has to be gone by.
 	let mut stop_by: Option<Instant> = None;

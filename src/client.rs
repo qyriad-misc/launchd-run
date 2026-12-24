@@ -21,7 +21,7 @@ use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
 use crate::property::Properties;
-use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, Stdio};
+use crate::protocol::{self, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
 use crate::sys::{self, Signals};
 use crate::{supervisor, tty};
 
@@ -60,21 +60,21 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	// Until the command starts, a signal cancels it. After that, if we're attached to it
 	// we're part of its pipeline, and what's sent to us is passed on.
 	let mut caught = vec![SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2];
-	if spec.stdio == Stdio::Terminal {
+	if spec.stdio == StdioTarget::Terminal {
 		caught.push(SIGWINCH);
 	}
 	let signals = Signals::catch_unless_ignored(&caught).map_err(|e| format!("cannot set up signal handling: {e}"))?;
 
 	let (mut terminal, its_end) = match spec.stdio {
-		Stdio::Terminal => {
+		StdioTarget::Terminal => {
 			let (terminal, its_end) = tty::open().map_err(|e| format!("cannot create a terminal: {e}"))?;
 			(Some(terminal), Some(its_end))
 		},
-		Stdio::Job | Stdio::Client => (None, None),
+		StdioTarget::Log | StdioTarget::Client => (None, None),
 	};
 	let descriptors: Vec<RawFd> = match &its_end {
 		Some(its_end) => vec![its_end.as_raw_fd()],
-		None if spec.stdio == Stdio::Client => vec![0, 1, 2],
+		None if spec.stdio == StdioTarget::Client => vec![0, 1, 2],
 		None => Vec::new(),
 	};
 	let log = match properties.job.get("StandardOutPath") {
@@ -150,13 +150,13 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 
 	if !cli.quiet {
 		note!("Running as unit: {unit} ({service})");
-		if spec.stdio == Stdio::Job {
+		if spec.stdio == StdioTarget::Log {
 			note!("{logs}");
 		}
 	}
 
 	let mut signals = Some(signals);
-	if spec.stdio == Stdio::Job {
+	if spec.stdio == StdioTarget::Log {
 		// From here on, interrupting us only means no longer waiting.
 		if let Some(&signal) = signals.take().map(Signals::release).unwrap_or_default().first() {
 			sys::die_by_signal(signal);
@@ -191,7 +191,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 
 	// The job's own log only has something in it if the supervisor had trouble.
-	if spec.stdio != Stdio::Job && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
+	if spec.stdio != StdioTarget::Log && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
 		let _ = fs::remove_file(&log);
 	}
 
@@ -331,13 +331,13 @@ fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpe
 	// As systemd-run does when given both: a terminal only if we're on one ourselves.
 	let on_a_terminal = io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
 	let stdio = match (cli.pty, cli.pipe) {
-		(true, false) => Stdio::Terminal,
-		(true, true) if on_a_terminal => Stdio::Terminal,
-		(_, true) => Stdio::Client,
-		(false, false) => Stdio::Job,
+		(true, false) => StdioTarget::Terminal,
+		(true, true) if on_a_terminal => StdioTarget::Terminal,
+		(_, true) => StdioTarget::Client,
+		(false, false) => StdioTarget::Log,
 	};
 
-	if stdio != Stdio::Job {
+	if stdio != StdioTarget::Log {
 		let redirected = ["StandardInPath", "StandardOutPath", "StandardErrorPath"];
 		if let Some(key) = redirected.iter().find(|&&key| properties.job.contains_key(key)) {
 			return Err(format!("{key} can't be used with --pipe or --pty, which connect the command to you"));
@@ -351,7 +351,7 @@ fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpe
 		environment.push(environment_assignment(assignment)?);
 	}
 	// The terminal type is a property of the terminal we're handing over.
-	if stdio == Stdio::Terminal && !environment.iter().any(|(name, _)| name == "TERM") {
+	if stdio == StdioTarget::Terminal && !environment.iter().any(|(name, _)| name == "TERM") {
 		environment.extend(env::var_os("TERM").map(|term| (OsString::from("TERM"), term)));
 	}
 

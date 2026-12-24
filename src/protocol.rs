@@ -39,7 +39,7 @@ pub struct JobSpec {
 	pub stop_timeout: Duration,
 	/// Leave other processes running when the main one exits.
 	pub abandon_process_group: bool,
-	pub stdio: Stdio,
+	pub stdio: StdioTarget,
 	/// Wait this long before starting the command.
 	pub delay: Option<Duration>,
 }
@@ -104,9 +104,9 @@ pub struct Limit {
 
 /// Where the command's stdin, stdout and stderr go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Stdio {
+pub enum StdioTarget {
 	/// Wherever the job's own go, which is the log file.
-	Job,
+	Log,
 	/// The client's, sent along with the `JobSpec` as three descriptors.
 	Client,
 	/// A new terminal, whose end is sent along with the `JobSpec`.
