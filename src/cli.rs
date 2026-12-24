@@ -19,6 +19,10 @@ pub struct Cli {
 	#[arg(short = 'P', long)]
 	pub pipe: bool,
 
+	/// Run the command on a new terminal, relayed to ours, and wait for it
+	#[arg(short = 't', long)]
+	pub pty: bool,
+
 	/// Don't print informational messages
 	#[arg(short, long)]
 	pub quiet: bool,
@@ -28,7 +32,7 @@ pub struct Cli {
 	pub collect: bool,
 
 	/// Keep the unit loaded after the command exits successfully
-	#[arg(short, long, conflicts_with_all = ["wait", "pipe"])]
+	#[arg(short, long, conflicts_with_all = ["wait", "pipe", "pty"])]
 	pub remain_after_exit: bool,
 
 	/// Set an environment variable; without =VALUE, pass on the current one

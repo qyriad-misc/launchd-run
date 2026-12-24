@@ -18,7 +18,7 @@ use libc::{
 
 use crate::launchd;
 use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
-use crate::sys::{self, Signals};
+use crate::sys::{self, Members, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
 
@@ -108,10 +108,19 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 		.envs(spec.environment.iter().map(|(name, value)| (name, value)))
 		.current_dir(&spec.working_directory);
 
-	if spec.stdio == Stdio::Client {
-		let [stdin, stdout, stderr] = <[OwnedFd; 3]>::try_from(descriptors)
-			.map_err(|received| format!("expected 3 descriptors, got {}", received.len()))?;
-		command.stdin(stdin).stdout(stdout).stderr(stderr);
+	let wrong_count = |received: Vec<OwnedFd>| format!("received {} descriptors", received.len());
+	match spec.stdio {
+		Stdio::Job => {},
+		Stdio::Client => {
+			let [stdin, stdout, stderr] = <[OwnedFd; 3]>::try_from(descriptors).map_err(wrong_count)?;
+			command.stdin(stdin).stdout(stdout).stderr(stderr);
+		},
+		Stdio::Terminal => {
+			let [terminal] = <[OwnedFd; 1]>::try_from(descriptors).map_err(wrong_count)?;
+			let copy = || terminal.try_clone().map_err(|e| format!("cannot duplicate the terminal: {e}"));
+			command.stdin(copy()?).stdout(copy()?).stderr(terminal);
+			sys::start_session_on_stdin(&mut command);
+		},
 	}
 
 	command.spawn().map_err(|e| {
@@ -126,12 +135,15 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 
 /// Waits for the command to exit, passing our signals on, then cleans up after it.
 ///
-/// The command shares our process group, so that even if we're killed outright,
-/// launchd still sends it a SIGTERM.
+/// Unless it has a terminal of its own, the command shares our process group, so that
+/// even if we're killed outright, launchd still sends it a SIGTERM.
 fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> Result<Outcome, String> {
 	// wait4 instead of `Child::wait`, which can't report resource usage.
 	let pid = child.id() as pid_t;
-	let group = sys::process_group();
+	let members = match spec.stdio {
+		Stdio::Terminal => Members::Session(pid),
+		Stdio::Job | Stdio::Client => Members::Group(sys::process_group()),
+	};
 	// Set once we've been asked to stop: when everything has to be gone by.
 	let mut stop_by: Option<Instant> = None;
 	let mut killed = false;
@@ -142,24 +154,24 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 		}
 
 		let timeout = stop_by.filter(|_| !killed).map(|at| at.saturating_duration_since(Instant::now()));
-		sys::wait_readable(&[signals.descriptor()], timeout).map_err(|e| format!("cannot poll: {e}"))?;
+		sys::wait_ready(&[signals.descriptor()], &[], timeout).map_err(|e| format!("cannot wait for signals: {e}"))?;
 
 		for signal in signals.drain() {
 			// SIGCHLD is just the wakeup for `try_wait` above.
 			if signal == SIGCHLD {
 				continue;
 			}
-			sys::signal_others_in_group(group, signal);
+			sys::signal_other_members(members, signal);
 			// SIGTERM is how launchd asks a job to stop, so it comes with a deadline.
 			if signal == SIGTERM {
 				// A stopped process can't act on it until it's continued.
-				sys::signal_others_in_group(group, SIGCONT);
+				sys::signal_other_members(members, SIGCONT);
 				stop_by.get_or_insert_with(|| Instant::now() + spec.stop_timeout);
 			}
 		}
 
 		if !killed && stop_by.is_some_and(|at| Instant::now() >= at) {
-			sys::signal_others_in_group(group, SIGKILL);
+			sys::signal_other_members(members, SIGKILL);
 			killed = true;
 		}
 	};
@@ -169,7 +181,7 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 		// A stop that's under way keeps its deadline: launchd is counting from when it
 		// asked, and kills us soon after.
 		let kill_at = stop_by.unwrap_or_else(|| Instant::now() + spec.stop_timeout);
-		terminate_leftovers(group, kill_at);
+		terminate_leftovers(members, kill_at);
 	}
 
 	let time = |spent: libc::timeval| Duration::new(spent.tv_sec as u64, spent.tv_usec as u32 * 1000);
@@ -184,17 +196,17 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 
 /// What systemd does with the rest of a unit's cgroup once the main process is gone.
 /// launchd only sends these a SIGTERM, and never follows up.
-fn terminate_leftovers(group: pid_t, kill_at: Instant) {
-	if sys::others_in_group(group).is_empty() {
+fn terminate_leftovers(members: Members, kill_at: Instant) {
+	if sys::other_members(members).is_empty() {
 		return;
 	}
-	sys::signal_others_in_group(group, SIGTERM);
+	sys::signal_other_members(members, SIGTERM);
 	// So that stopped ones get to act on it, as systemd.kill(5) has it.
-	sys::signal_others_in_group(group, SIGCONT);
+	sys::signal_other_members(members, SIGCONT);
 
-	while !sys::others_in_group(group).is_empty() {
+	while !sys::other_members(members).is_empty() {
 		if Instant::now() >= kill_at {
-			sys::signal_others_in_group(group, SIGKILL);
+			sys::signal_other_members(members, SIGKILL);
 			return;
 		}
 		thread::sleep(Duration::from_millis(20));

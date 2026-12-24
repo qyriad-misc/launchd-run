@@ -4,7 +4,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use libc::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, c_int};
+use libc::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int};
 
 use crate::cli::Cli;
 use crate::launchd::{self, Domain};
 use crate::plist::{self, Dictionary, Value};
 use crate::protocol::{self, JobSpec, Outcome, Report, Stdio};
 use crate::sys::{self, Signals};
-use crate::supervisor;
+use crate::{supervisor, tty};
 
 /// How long launchd gets to start the supervisor. This is for jobs that are never going
 /// to connect, so it's generous: a busy machine can take a long while to get to one.
@@ -52,11 +52,23 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	let spec = job_spec(&cli, domain)?;
 	// Until the command starts, a signal cancels it. After that, if we're attached to it
 	// we're part of its pipeline, and what's sent to us is passed on.
-	let signals = Signals::catch_unless_ignored(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
-		.map_err(|e| format!("cannot set up signal handling: {e}"))?;
-	let descriptors: &[RawFd] = match spec.stdio {
-		Stdio::Client => &[0, 1, 2],
-		Stdio::Job => &[],
+	let mut caught = vec![SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2];
+	if spec.stdio == Stdio::Terminal {
+		caught.push(SIGWINCH);
+	}
+	let signals = Signals::catch_unless_ignored(&caught).map_err(|e| format!("cannot set up signal handling: {e}"))?;
+
+	let (mut terminal, its_end) = match spec.stdio {
+		Stdio::Terminal => {
+			let (terminal, its_end) = tty::open().map_err(|e| format!("cannot create a terminal: {e}"))?;
+			(Some(terminal), Some(its_end))
+		},
+		Stdio::Job | Stdio::Client => (None, None),
+	};
+	let descriptors: Vec<RawFd> = match &its_end {
+		Some(its_end) => vec![its_end.as_raw_fd()],
+		None if spec.stdio == Stdio::Client => vec![0, 1, 2],
+		None => Vec::new(),
 	};
 	let log = log_path(domain, &unit)?;
 
@@ -96,7 +108,9 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	};
 
 	let lost = |e: io::Error| format!("lost contact with the supervisor: {e}; see {}", log.display());
-	protocol::send(&supervisor, &spec, descriptors).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
+	protocol::send(&supervisor, &spec, &descriptors).map_err(|e| format!("cannot send the job to the supervisor: {e}"))?;
+	// The terminal can only report EOF once we're not holding the command's end open.
+	drop(its_end);
 	let (report, _) = protocol::receive::<Report>(&supervisor).map_err(lost)?;
 
 	let supervisor_pid = match report {
@@ -127,8 +141,23 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		}
 	}
 
-	if let Some(signals) = &signals {
-		forward_signals_until_readable(signals, &supervisor, supervisor_pid).map_err(lost)?;
+	// Set if the command's input ended early because we couldn't read ours.
+	let mut input_error = None;
+	match (&mut terminal, &signals) {
+		(Some(terminal), Some(signals)) => match terminal.relay(signals, &supervisor, supervisor_pid) {
+			// Our output went away; leaving hangs up the command's terminal.
+			Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(ExitCode::from(128 + SIGPIPE as u8)),
+			Err(e) => return Err(format!("cannot relay the terminal: {e}")),
+			Ok(tty::Relayed::Abandoned(signal)) => {
+				sys::die_by_signal(signal);
+				return Ok(ExitCode::from(128 + signal as u8));
+			},
+			Ok(tty::Relayed::Finished { input_error: error }) => input_error = error,
+		},
+		(None, Some(signals)) => {
+			forward_signals_until_readable(signals, &supervisor, supervisor_pid).map_err(lost)?;
+		},
+		(_, None) => {},
 	}
 	let (outcome, cleanup_error) = match protocol::receive::<Report>(&supervisor).map_err(lost)? {
 		(Report::Exited { outcome, cleanup_error }, _) => (outcome, cleanup_error),
@@ -140,7 +169,7 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 
 	// The job's own log only has something in it if the supervisor had trouble.
-	if spec.stdio == Stdio::Client && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
+	if spec.stdio != Stdio::Job && fs::metadata(&log).is_ok_and(|log| log.len() == 0) {
 		let _ = fs::remove_file(&log);
 	}
 
@@ -153,15 +182,21 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	} else if !cli.quiet && !outcome.status().success() && launchd::is_loaded(&service)? {
 		note!("The failed unit is still loaded; remove it with: launchctl bootout {service}");
 	}
+	if let Some(error) = input_error {
+		note!("launchd-run: cannot read our stdin, so the command's input was cut short: {error}");
+		if outcome.status().success() {
+			return Ok(ExitCode::FAILURE);
+		}
+	}
 	Ok(exit_code(&outcome))
 }
 
 /// Passes our signals on to the supervisor until it has something to say.
 fn forward_signals_until_readable(signals: &Signals, supervisor: &UnixStream, supervisor_pid: i32) -> io::Result<()> {
 	loop {
-		let ready = sys::wait_readable(&[supervisor.as_raw_fd(), signals.descriptor()], None)?;
+		let (readable, _) = sys::wait_ready(&[supervisor.as_raw_fd(), signals.descriptor()], &[], None)?;
 		signals.drain().into_iter().for_each(|signal| sys::send_signal(supervisor_pid, signal));
-		if ready[0] {
+		if readable[0] {
 			return Ok(());
 		}
 	}
@@ -226,6 +261,22 @@ fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
 		home_directory()?
 	};
 
+	// As systemd-run does when given both: a terminal only if we're on one ourselves.
+	let on_a_terminal = io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
+	let stdio = match (cli.pty, cli.pipe) {
+		(true, false) => Stdio::Terminal,
+		(true, true) if on_a_terminal => Stdio::Terminal,
+		(_, true) => Stdio::Client,
+		(false, false) => Stdio::Job,
+	};
+
+	let mut environment: Vec<(OsString, OsString)> =
+		cli.setenv.iter().map(|s| environment_assignment(s)).collect::<Result<_, _>>()?;
+	// The terminal type is a property of the terminal we're handing over.
+	if stdio == Stdio::Terminal && !environment.iter().any(|(name, _)| name == "TERM") {
+		environment.extend(env::var_os("TERM").map(|term| (OsString::from("TERM"), term)));
+	}
+
 	// clap guarantees at least one element.
 	let (command, arguments) = cli.command.split_first().ok_or("no command given")?;
 	let program = resolve_program(command, &current_directory()?, env::var_os("PATH").as_deref())?;
@@ -234,16 +285,13 @@ fn job_spec(cli: &Cli, domain: Domain) -> Result<JobSpec, String> {
 		program,
 		argv0: command.clone(),
 		arguments: arguments.to_vec(),
-		environment: cli.setenv.iter().map(|s| environment_assignment(s)).collect::<Result<_, _>>()?,
+		environment,
 		working_directory,
 		remove_on_success: !cli.remain_after_exit,
 		remove_on_failure: cli.collect,
 		stop_timeout: DEFAULT_STOP_TIMEOUT,
 		abandon_process_group: false,
-		stdio: match cli.pipe {
-			true => Stdio::Client,
-			false => Stdio::Job,
-		},
+		stdio,
 	})
 }
 
@@ -390,6 +438,10 @@ impl Rendezvous {
 		let listener = UnixListener::bind(&socket_path)
 			.map_err(|e| format!("cannot listen on {}: {e}", socket_path.display()))?;
 		allow_ourselves(&socket_path, 0o600)?;
+		// Better found out now than with a job loaded. A few more get opened later.
+		if !sys::fits_select(listener.as_raw_fd() + 16) {
+			return Err("too many file descriptors are open".to_string());
+		}
 
 		Ok(Self { directory, socket_path, listener })
 	}
@@ -402,12 +454,12 @@ impl Rendezvous {
 				return Err(io::ErrorKind::TimedOut.into());
 			}
 			let watched = [self.listener.as_raw_fd(), signals.descriptor()];
-			let ready = sys::wait_readable(&watched, Some(remaining))?;
+			let (readable, _) = sys::wait_ready(&watched, &[], Some(remaining))?;
 
-			if let Some(&signal) = signals.drain().first() {
+			if let Some(&signal) = signals.drain().iter().find(|&&signal| signal != SIGWINCH) {
 				return Ok(Accepted::Signal(signal));
 			}
-			if ready[0] {
+			if readable[0] {
 				let (socket, _) = self.listener.accept()?;
 				// We're about to send it our environment.
 				if sys::peer_uid(&socket)? != sys::effective_uid() {

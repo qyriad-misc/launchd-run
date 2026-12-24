@@ -17,6 +17,7 @@ mod plist;
 mod protocol;
 mod supervisor;
 mod sys;
+mod tty;
 
 use std::env;
 use std::ffi::OsString;

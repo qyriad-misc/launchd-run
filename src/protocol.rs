@@ -45,6 +45,8 @@ pub enum Stdio {
 	Job,
 	/// The client's, sent along with the `JobSpec` as three descriptors.
 	Client,
+	/// A new terminal, whose end is sent along with the `JobSpec`.
+	Terminal,
 }
 
 impl JobSpec {

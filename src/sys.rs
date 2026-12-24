@@ -5,7 +5,9 @@ use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
@@ -61,21 +63,138 @@ pub fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
 	Ok(uid)
 }
 
-/// Waits until any of `descriptors` can be read (or has hung up), or the timeout passes.
-/// The result says which ones, in order.
-pub fn wait_readable(descriptors: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<bool>> {
-	let mut polled: Vec<libc::pollfd> = descriptors
-		.iter()
-		.map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
-		.collect();
+/// Waits until any of `read` can be read from (or has hung up), any of `write` can be
+/// written to, or the timeout passes. The results say which, in order.
+/// Negative descriptors are skipped.
+///
+/// This is select(2) rather than poll(2) because on macOS, poll reports `POLLNVAL` for
+/// `/dev/tty`, which may well be our stdin.
+pub fn wait_ready(read: &[RawFd], write: &[RawFd], timeout: Option<Duration>) -> io::Result<(Vec<bool>, Vec<bool>)> {
+	let highest = read.iter().chain(write).copied().max().unwrap_or(-1);
+	if !fits_select(highest) {
+		return Err(io::Error::other("too many file descriptors are open"));
+	}
 
-	// Round up, so a nearly-expired timeout doesn't turn into a busy loop.
-	let milliseconds = timeout.map_or(-1, |timeout| {
-		c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(c_int::MAX)
-	});
-	retry(|| unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, milliseconds) })?;
+	let set_of = |descriptors: &[RawFd]| unsafe {
+		let mut set: libc::fd_set = mem::zeroed();
+		descriptors.iter().filter(|&&fd| fd >= 0).for_each(|&fd| libc::FD_SET(fd, &mut set));
+		set
+	};
 
-	Ok(polled.iter().map(|polled| polled.revents != 0).collect())
+	let (mut readable, mut writable);
+	loop {
+		// select overwrites all of these, so they're rebuilt for each attempt.
+		(readable, writable) = (set_of(read), set_of(write));
+		let mut limit = timeout.map(|timeout| libc::timeval {
+			tv_sec: timeout.as_secs() as libc::time_t,
+			tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+		});
+		let limit = limit.as_mut().map_or(ptr::null_mut(), |limit| limit as *mut _);
+
+		match check(unsafe { libc::select(highest + 1, &mut readable, &mut writable, ptr::null_mut(), limit) }) {
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(e) => return Err(e),
+			Ok(_) => break,
+		}
+	}
+
+	let which = |descriptors: &[RawFd], set: &libc::fd_set| {
+		descriptors.iter().map(|&fd| fd >= 0 && unsafe { libc::FD_ISSET(fd, set) }).collect()
+	};
+	Ok((which(read, &readable), which(write, &writable)))
+}
+
+/// Whether `wait_ready` can watch this descriptor, which select's fixed-size sets limit.
+pub fn fits_select(descriptor: RawFd) -> bool {
+	descriptor < libc::FD_SETSIZE as RawFd
+}
+
+pub fn set_nonblocking(descriptor: RawFd) -> io::Result<()> {
+	let flags = check(unsafe { libc::fcntl(descriptor, libc::F_GETFL) })?;
+	check(unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+	Ok(())
+}
+
+fn set_close_on_exec(descriptor: RawFd) -> io::Result<()> {
+	check(unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+	Ok(())
+}
+
+/// The terminal settings of `descriptor`, or `None` if it isn't a terminal.
+pub fn terminal_attributes(descriptor: RawFd) -> Option<libc::termios> {
+	let mut attributes = unsafe { mem::zeroed() };
+	(unsafe { libc::tcgetattr(descriptor, &mut attributes) } == 0).then_some(attributes)
+}
+
+pub fn window_size(descriptor: RawFd) -> Option<libc::winsize> {
+	let mut size: libc::winsize = unsafe { mem::zeroed() };
+	(unsafe { libc::ioctl(descriptor, libc::TIOCGWINSZ, &mut size) } == 0).then_some(size)
+}
+
+/// The kernel sends SIGWINCH to whoever is in the foreground of the terminal.
+pub fn set_window_size(descriptor: RawFd, size: libc::winsize) -> io::Result<()> {
+	check(unsafe { libc::ioctl(descriptor, libc::TIOCSWINSZ, &size) })?;
+	Ok(())
+}
+
+/// Returns the master and slave ends of a new pseudo-terminal.
+pub fn open_terminal(
+	mut attributes: Option<libc::termios>,
+	mut size: Option<libc::winsize>,
+) -> io::Result<(OwnedFd, OwnedFd)> {
+	let (mut master, mut slave) = (0, 0);
+	let attributes = attributes.as_mut().map_or(ptr::null_mut(), |attributes| attributes as *mut _);
+	let size = size.as_mut().map_or(ptr::null_mut(), |size| size as *mut _);
+	check(unsafe { libc::openpty(&mut master, &mut slave, ptr::null_mut(), attributes, size) })?;
+
+	let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+	set_close_on_exec(master.as_raw_fd())?;
+	set_close_on_exec(slave.as_raw_fd())?;
+	Ok((master, slave))
+}
+
+pub fn disable_echo(descriptor: RawFd) -> io::Result<()> {
+	let mut attributes = terminal_attributes(descriptor).ok_or_else(io::Error::last_os_error)?;
+	attributes.c_lflag &= !libc::ECHO;
+	check(unsafe { libc::tcsetattr(descriptor, libc::TCSANOW, &attributes) })?;
+	Ok(())
+}
+
+/// A terminal in raw mode, until this is dropped.
+#[derive(Debug)]
+pub struct RawMode {
+	descriptor: RawFd,
+	original: libc::termios,
+}
+
+impl RawMode {
+	/// Does nothing, returning `None`, if `descriptor` isn't a terminal.
+	pub fn enter(descriptor: RawFd) -> io::Result<Option<Self>> {
+		let Some(original) = terminal_attributes(descriptor) else {
+			return Ok(None);
+		};
+		let mut raw = original;
+		unsafe { libc::cfmakeraw(&mut raw) };
+		check(unsafe { libc::tcsetattr(descriptor, libc::TCSADRAIN, &raw) })?;
+		Ok(Some(Self { descriptor, original }))
+	}
+}
+
+impl Drop for RawMode {
+	fn drop(&mut self) {
+		unsafe { libc::tcsetattr(self.descriptor, libc::TCSADRAIN, &self.original) };
+	}
+}
+
+/// Has the command start a new session, with its stdin as the controlling terminal.
+pub fn start_session_on_stdin(command: &mut Command) {
+	unsafe {
+		command.pre_exec(|| {
+			check(libc::setsid())?;
+			check(libc::ioctl(0, libc::TIOCSCTTY.into(), 0))?;
+			Ok(())
+		});
+	}
 }
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -103,8 +222,8 @@ impl Signals {
 		let mut ends = [0; 2];
 		check(unsafe { libc::pipe(ends.as_mut_ptr()) })?;
 		for end in ends {
-			check(unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) })?;
-			check(unsafe { libc::fcntl(end, libc::F_SETFL, libc::O_NONBLOCK) })?;
+			set_close_on_exec(end)?;
+			set_nonblocking(end)?;
 		}
 		SIGNAL_PIPE.store(ends[1], Ordering::Relaxed);
 
@@ -179,21 +298,39 @@ pub fn try_wait(pid: pid_t) -> io::Result<Option<(c_int, libc::rusage)>> {
 	Ok((reaped == pid).then_some((status, usage)))
 }
 
-/// Every process in `group` other than this one.
-pub fn others_in_group(group: pid_t) -> Vec<pid_t> {
-	// The return value's unit differs between libproc versions, so find the entries by
-	// looking for them instead. Unfilled slots stay zero.
-	let mut members = vec![0 as pid_t; 4096];
-	let size = mem::size_of_val(members.as_slice()) as c_int;
-	unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size) };
-
-	let ourselves = unsafe { libc::getpid() };
-	members.retain(|&pid| pid != 0 && pid != ourselves);
-	members
+/// The processes that make up a unit, as nearly as macOS can tell us without cgroups.
+#[derive(Debug, Clone, Copy)]
+pub enum Members {
+	/// A process group.
+	Group(pid_t),
+	/// A terminal session, whose job control splits it into many process groups.
+	Session(pid_t),
 }
 
-pub fn signal_others_in_group(group: pid_t, signal: c_int) {
-	for pid in others_in_group(group) {
+/// Every member other than this process.
+pub fn other_members(of: Members) -> Vec<pid_t> {
+	// The return values' units differ between libproc versions, so find the entries by
+	// looking for them instead. Unfilled slots stay zero.
+	let mut pids = vec![0 as pid_t; 16 * 1024];
+	let size = mem::size_of_val(pids.as_slice()) as c_int;
+	let buffer = pids.as_mut_ptr().cast();
+	unsafe {
+		match of {
+			Members::Group(group) => libc::proc_listpgrppids(group, buffer, size),
+			Members::Session(_) => libc::proc_listallpids(buffer, size),
+		}
+	};
+
+	let ourselves = unsafe { libc::getpid() };
+	pids.retain(|&pid| pid != 0 && pid != ourselves);
+	if let Members::Session(session) = of {
+		pids.retain(|&pid| unsafe { libc::getsid(pid) } == session);
+	}
+	pids
+}
+
+pub fn signal_other_members(of: Members, signal: c_int) {
+	for pid in other_members(of) {
 		send_signal(pid, signal);
 	}
 }
@@ -254,7 +391,7 @@ pub fn receive_with_descriptors(socket: &UnixStream, bytes: &mut [u8]) -> io::Re
 				let first = libc::CMSG_DATA(header).cast::<RawFd>();
 				for index in 0..payload / mem::size_of::<RawFd>() {
 					let descriptor = OwnedFd::from_raw_fd(first.add(index).read_unaligned());
-					check(libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+					set_close_on_exec(descriptor.as_raw_fd())?;
 					descriptors.push(descriptor);
 				}
 			}

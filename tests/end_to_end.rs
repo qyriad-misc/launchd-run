@@ -2,11 +2,14 @@
 //!
 //!     cargo test -- --include-ignored
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -465,6 +468,266 @@ fn interrupting_at_any_point_leaves_nothing_loaded() {
 
 #[test]
 #[ignore = "talks to the real launchd"]
+fn pty_gives_the_command_a_terminal() {
+	let unit = Unit::new("pty");
+
+	let output = unit
+		.command(&["--pty", "--quiet", "--collect", "-E", "TERM=vt100", "sh", "-c"])
+		.arg(r#"test -t 0 && test -t 1 && test -t 2 && echo "terminal: $TERM"; echo via-tty >/dev/tty; exit 5"#)
+		.output()
+		.unwrap();
+
+	assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "terminal: vt100\r\nvia-tty\r\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_passes_on_piped_input_and_its_end() {
+	let unit = Unit::new("ptyinput");
+
+	// No newline at the end, which takes a second ^D to get through.
+	let mut child = unit
+		.command(&["--pty", "--quiet", "wc", "-c"])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(b"abc").unwrap();
+	let output = child.wait_with_output().unwrap();
+
+	assert!(output.status.success());
+	// Nothing but wc's answer: the input isn't echoed back.
+	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "3");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_keeps_all_of_a_large_output() {
+	let unit = Unit::new("ptybulk");
+
+	let output = unit.run(&["--pty", "--quiet", "seq", "200000"]);
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	assert_eq!(stdout.lines().count(), 200_000);
+	assert!(stdout.ends_with("\r\n200000\r\n"));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_cleans_up_job_control_process_groups() {
+	let unit = Unit::new("ptyjobs");
+
+	let output = unit.run(&["--pty", "--quiet", "sh", "-c", r#"set -m; (trap "" HUP TERM; exec sleep 60) & echo $!"#]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+	assert!(pid.parse::<u32>().is_ok(), "{pid:?}");
+	wait_until("the background job is gone", || !is_running(&pid));
+}
+
+/// A terminal for `launchd-run` itself to be on, with us playing the person at it.
+#[derive(Debug)]
+struct OuterTerminal {
+	master: File,
+	slave: File,
+	output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl OuterTerminal {
+	fn open(rows: u16, columns: u16) -> Self {
+		let (mut master, mut slave) = (0, 0);
+		let mut size = libc::winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
+		let opened = unsafe {
+			libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
+		};
+		assert_eq!(opened, 0);
+		let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+
+		let output = Arc::new(Mutex::new(Vec::new()));
+		let (mut reader, collected) = (master.try_clone().unwrap(), Arc::clone(&output));
+		std::thread::spawn(move || {
+			let mut buffer = [0; 1024];
+			while let Ok(read @ 1..) = reader.read(&mut buffer) {
+				collected.lock().unwrap().extend_from_slice(&buffer[..read]);
+			}
+		});
+
+		Self { master, slave, output }
+	}
+
+	fn spawn(&self, mut command: Command) -> std::process::Child {
+		let stream = || Stdio::from(self.slave.try_clone().unwrap());
+		command.stdin(stream()).stdout(stream()).stderr(stream());
+		reset_signals(&mut command);
+		unsafe {
+			command.pre_exec(|| {
+				libc::setsid();
+				libc::ioctl(0, libc::TIOCSCTTY.into(), 0);
+				Ok(())
+			});
+		}
+		command.spawn().unwrap()
+	}
+
+	#[track_caller]
+	fn expect(&self, text: &str) {
+		wait_until(&format!("the terminal shows {text:?}"), || {
+			String::from_utf8_lossy(&self.output.lock().unwrap()).contains(text)
+		});
+	}
+
+	fn resize(&self, rows: u16, columns: u16) {
+		let size = libc::winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
+		assert_eq!(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) }, 0);
+	}
+
+	fn is_line_buffered(&self) -> bool {
+		let mut attributes = unsafe { std::mem::zeroed() };
+		assert_eq!(unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut attributes) }, 0);
+		attributes.c_lflag & libc::ICANON != 0
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_follows_our_terminal() {
+	let unit = Unit::new("ptyouter");
+	let mut terminal = OuterTerminal::open(24, 80);
+
+	// A shell between the terminal and launchd-run, as there would be in real life.
+	// It also lets us see what state the terminal is left in.
+	let mut shell = Command::new("/bin/sh");
+	shell
+		.args(["-c", r#""$@"; echo "exited $?"; stty -a"#, "sh", BIN, "--unit", &unit.name, "--pty", "--collect"])
+		.args(["sh", "-c", "stty size; read word; echo \"got $word\"; stty size; echo waiting; exec sleep 60"])
+		.env("HOME", &unit.home);
+	let mut shell = terminal.spawn(shell);
+	terminal.expect("24 80");
+	assert!(!terminal.is_line_buffered(), "our terminal should be in raw mode");
+
+	terminal.resize(40, 100);
+	terminal.master.write_all(b"hello\r").unwrap();
+	terminal.expect("got hello");
+	terminal.expect("40 100");
+	// A shell that's waiting on a child which then exits normally takes it that the
+	// child dealt with ^C. By now it's past the last one it waits on.
+	terminal.expect("waiting");
+
+	// ^C is just a byte to our raw terminal; it's the command's terminal that acts on it.
+	terminal.master.write_all(b"\x03").unwrap();
+	terminal.expect("exited 130");
+	// `stty -a` lists a disabled flag as `-icanon`.
+	terminal.expect(" icanon");
+	assert!(shell.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_passes_on_long_lines_of_piped_input() {
+	let unit = Unit::new("ptylong");
+
+	// Far longer than a terminal will hold of one line.
+	let input = [vec![b'a'; 5000], vec![b'\n'], vec![b'b'; 3000]].concat();
+	let mut client = unit
+		.command(&["--pty", "--quiet", "--collect", "wc", "-c"])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	client.stdin.take().unwrap().write_all(&input).unwrap();
+
+	assert!(wait_for_exit(&mut client).success());
+	let output = client.wait_with_output().unwrap();
+	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "8001");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_can_be_stopped_while_nothing_reads_its_output() {
+	let unit = Unit::new("ptystall");
+
+	let mut client = unit
+		.command(&["--pty", "--quiet", "--collect", "yes"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	// Once no more fits in its stdout, every buffer on the way there is full too.
+	let stdout = client.stdout.as_ref().unwrap().as_raw_fd();
+	let queued = || {
+		let mut bytes: libc::c_int = 0;
+		assert_eq!(unsafe { libc::ioctl(stdout, libc::FIONREAD, &mut bytes) }, 0);
+		bytes
+	};
+	wait_until("its stdout is full", || {
+		let before = queued();
+		sleep(Duration::from_millis(500));
+		// A pipe here holds 16 KiB or more, not all of which gets used.
+		before >= 8 * 1024 && queued() == before
+	});
+	signal(&client, "-TERM");
+
+	assert_eq!(wait_for_exit(&mut client).signal(), Some(15));
+	wait_until("the unit unloads", || !unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_copes_with_a_non_blocking_stdout() {
+	let unit = Unit::new("ptynonblock");
+	let (mut ours, theirs) = UnixStream::pair().unwrap();
+	theirs.set_nonblocking(true).unwrap();
+
+	let mut client = {
+		// Dropped once spawned, so that only launchd-run holds the far end.
+		let mut command = unit.command(&["--pty", "--quiet", "--collect", "seq", "50000"]);
+		command.stdin(Stdio::null()).stdout(OwnedFd::from(theirs));
+		command.spawn().unwrap()
+	};
+	sleep(Duration::from_secs(1));
+	let mut output = String::new();
+	ours.read_to_string(&mut output).unwrap();
+
+	assert!(wait_for_exit(&mut client).success());
+	assert_eq!(output.lines().count(), 50_000);
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn too_many_open_files_is_reported_and_leaves_nothing() {
+	let unit = Unit::new("manyfds");
+	// Short enough for a socket path, or we'd fall back to /tmp and test nothing.
+	let temporary = PathBuf::from(format!("/tmp/lr-fds.{}", std::process::id()));
+	fs::create_dir_all(&temporary).unwrap();
+
+	let mut command = unit.command(&["--pipe", "--quiet", "--collect", "true"]);
+	command.env("TMPDIR", &temporary);
+	// Every descriptor up to past what select(2) can watch, leaving no gaps to open into.
+	unsafe {
+		command.pre_exec(|| {
+			let mut limit: libc::rlimit = std::mem::zeroed();
+			libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+			limit.rlim_cur = 4096;
+			libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+			let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+			for descriptor in 3..1100 {
+				if libc::dup2(null, descriptor) < 0 {
+					return Err(std::io::Error::last_os_error());
+				}
+			}
+			Ok(())
+		});
+	}
+	let output = command.output().unwrap();
+
+	assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+	assert!(stderr(&output).contains("too many file descriptors"), "{}", stderr(&output));
+	assert!(!unit.is_loaded());
+	assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+	fs::remove_dir(&temporary).unwrap();
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
 fn failed_units_left_loaded_are_pointed_out() {
 	let unit = Unit::new("hint");
 
@@ -472,6 +735,22 @@ fn failed_units_left_loaded_are_pointed_out() {
 
 	assert_eq!(output.status.code(), Some(1));
 	assert!(stderr(&output).contains("still loaded"), "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn pty_reports_input_it_cannot_read() {
+	let unit = Unit::new("ptydir");
+
+	// Reading a directory fails.
+	let output = unit
+		.command(&["--pty", "--quiet", "cat"])
+		.stdin(File::open(&unit.home).unwrap())
+		.output()
+		.unwrap();
+
+	assert_eq!(output.status.code(), Some(1));
+	assert!(stderr(&output).contains("cannot read our stdin"), "{}", stderr(&output));
 }
 
 #[test]
