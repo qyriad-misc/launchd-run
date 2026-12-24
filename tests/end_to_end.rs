@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -808,6 +809,55 @@ fn leftovers_are_killed_when_the_main_process_is_slow_to_stop() {
 
 #[test]
 #[ignore = "talks to the real launchd"]
+fn on_active_delays_the_command() {
+	let unit = Unit::new("delay");
+
+	let asked = Instant::now();
+	let output = unit.run(&["--on-active", "2s", "echo", "rang"]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert!(stderr(&output).contains("Scheduled as unit:"), "{}", stderr(&output));
+	assert!(asked.elapsed() < Duration::from_secs(2), "scheduling shouldn't wait");
+	assert_eq!(unit.log(), "");
+
+	wait_until("the command has run and the unit unloaded", || !unit.is_loaded());
+	assert!(asked.elapsed() >= Duration::from_secs(2));
+	assert_eq!(unit.log(), "rang\n");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_delayed_command_can_be_cancelled() {
+	let unit = Unit::new("cancel");
+
+	assert!(unit.run(&["--on-active", "1h", "echo", "rang"]).status.success());
+	assert!(unit.is_loaded());
+	launchctl(&["bootout", &unit.service()]);
+	wait_until("the unit unloads", || !unit.is_loaded());
+	assert_eq!(unit.log(), "");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn only_stopping_signals_cancel_a_delayed_command() {
+	let unit = Unit::new("delaysignal");
+
+	let scheduled = Instant::now();
+	assert!(unit.run(&["--on-active", "2s", "echo", "rang"]).status.success());
+	launchctl(&["kill", "SIGHUP", &unit.service()]);
+	wait_until("the unit unloads", || !unit.is_loaded());
+	assert_eq!(unit.log(), "rang\n");
+	// Nor did it start the command early.
+	assert!(scheduled.elapsed() >= Duration::from_secs(2), "{:?}", scheduled.elapsed());
+
+	fs::remove_file(unit.log_path()).unwrap();
+	assert!(unit.run(&["--on-active", "1h", "echo", "rang"]).status.success());
+	launchctl(&["kill", "SIGTERM", &unit.service()]);
+	wait_until("the unit unloads", || !unit.is_loaded());
+	assert_eq!(unit.log(), "");
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
 fn failed_units_left_loaded_are_pointed_out() {
 	let unit = Unit::new("hint");
 
@@ -946,5 +996,48 @@ fn options_that_contradict_each_other_are_refused() {
 		assert_eq!(output.status.code(), Some(1), "{arguments:?}");
 		assert!(stderr(&output).contains(message), "{}", stderr(&output));
 		assert!(!unit.is_loaded());
+	}
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_bad_directory_is_reported_before_the_delay() {
+	let unit = Unit::new("earlyfail");
+
+	let output = unit.run(&["--on-active", "1h", "--working-directory=/nonexistent", "true"]);
+
+	assert_eq!(output.status.code(), Some(1));
+	assert!(stderr(&output).contains("is not a directory"), "{}", stderr(&output));
+	assert!(!unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn failures_after_the_delay_are_not_silent() {
+	let unit = Unit::new("latefail");
+	let program = unit.home.join("program");
+
+	// Nobody's attached by then, so the unit and its log are all there is to tell.
+	for collect in [false, true] {
+		fs::write(&program, "#!/bin/sh\n").unwrap();
+		fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+		let mut command = unit.command(&["--quiet", "--on-active", "2s"]);
+		if collect {
+			command.arg("--collect");
+		}
+		assert!(command.arg(&program).status().unwrap().success());
+		fs::remove_file(&program).unwrap();
+
+		match collect {
+			false => wait_until("the unit shows it failed", || unit.last_exit_status() == Some(1 << 8)),
+			true => wait_until("the unit is collected", || !unit.is_loaded()),
+		}
+		assert!(unit.log().contains("cannot run"), "{}", unit.log());
+
+		if !collect {
+			launchctl(&["bootout", &unit.service()]);
+			wait_until("the unit unloads", || !unit.is_loaded());
+			fs::remove_file(unit.log_path()).unwrap();
+		}
 	}
 }

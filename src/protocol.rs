@@ -40,6 +40,8 @@ pub struct JobSpec {
 	/// Leave other processes running when the main one exits.
 	pub abandon_process_group: bool,
 	pub stdio: Stdio,
+	/// Wait this long before starting the command.
+	pub delay: Option<Duration>,
 }
 
 /// A resource launchd.plist(5) can limit.
@@ -123,6 +125,8 @@ impl JobSpec {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Report {
+	/// The command will start after its delay. Nothing more is reported.
+	Scheduled,
 	/// Carries the supervisor's process ID, which the client sends signals on to.
 	Started(i32),
 	/// The command never ran.

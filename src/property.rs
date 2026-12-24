@@ -76,7 +76,9 @@ fn refusal(key: &str) -> Option<&'static str> {
 			"the command is started exactly once; restarting it isn't supported"
 		},
 		"StartInterval" | "StartCalendarInterval" | "StartOnMount" | "WatchPaths" | "QueueDirectories"
-		| "Sockets" | "MachServices" | "LaunchEvents" | "inetdCompatibility" => "launch triggers aren't supported",
+		| "Sockets" | "MachServices" | "LaunchEvents" | "inetdCompatibility" => {
+			"launch triggers aren't supported; for a delay, use --on-active"
+		},
 		"LimitLoadToSessionType" => "it follows from --user or --system",
 		// The supervisor would become that user too, and couldn't do its job.
 		"UserName" | "GroupName" | "InitGroups" => "running as another user isn't supported yet",

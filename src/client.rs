@@ -130,6 +130,14 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 
 	let supervisor_pid = match report {
 		Report::Started(pid) => pid,
+		Report::Scheduled => {
+			if !cli.quiet {
+				note!("Scheduled as unit: {unit} ({service})");
+				note!("Runs in: {:?}", spec.delay.unwrap_or_default());
+				note!("{logs}");
+			}
+			return Ok(ExitCode::SUCCESS);
+		},
 		Report::Failed(message) => {
 			wait_for_hangup(&supervisor);
 			launchd::wait_until_unloaded(&service);
@@ -332,6 +340,7 @@ fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpe
 		stop_timeout: properties.exit_timeout.map_or(DEFAULT_STOP_TIMEOUT, |seconds| Duration::from_secs(seconds.into())),
 		abandon_process_group: properties.abandon_process_group,
 		stdio,
+		delay: cli.on_active,
 	})
 }
 

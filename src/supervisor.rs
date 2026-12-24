@@ -55,21 +55,27 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		},
 	};
 
+	// Nobody stays around for a delayed command, so it's reported right away.
+	let mut client = Some(client);
+	if let Some(delay) = spec.delay {
+		if let Err(message) = check_working_directory(&spec).and_then(|()| resource_limits(&spec).map(drop)) {
+			return fail_to_start(client, service, &spec, message);
+		}
+		report(client.take().as_ref(), &Report::Scheduled);
+
+		if !sleep_unless_stopped(delay, &signals)? {
+			// If it's `launchctl bootout` stopping us, the job is already on its way out.
+			let _ = launchd::bootout(service);
+			return Ok(ExitCode::SUCCESS);
+		}
+	}
+
 	let started = Instant::now();
 	let child = match spawn(&spec, descriptors) {
 		Ok(child) => child,
-		Err(message) => {
-			// Unloaded first, so that if that fails too it can be said along with the rest.
-			let message = match launchd::bootout(service) {
-				Ok(()) => message,
-				Err(e) => format!("{message}\nand its unit couldn't be removed: {e}"),
-			};
-			// Failing to report this is harmless; the client notices the hangup.
-			let _ = protocol::send(&client, &Report::Failed(message), &[]);
-			return Ok(ExitCode::FAILURE);
-		},
+		Err(message) => return fail_to_start(client, service, &spec, message),
 	};
-	let _ = protocol::send(&client, &Report::Started(process::id() as pid_t), &[]);
+	report(client.as_ref(), &Report::Started(process::id() as pid_t));
 
 	let outcome = wait(&child, &spec, &signals, started)?;
 	let status = outcome.status();
@@ -81,11 +87,70 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	if let Some(error) = &cleanup_error {
 		eprintln!("launchd-run: {error}");
 	}
-	// The client may well have left by now.
-	let _ = protocol::send(&client, &Report::Exited { outcome, cleanup_error }, &[]);
+	report(client.as_ref(), &Report::Exited { outcome, cleanup_error });
 
 	// If the unit stays loaded, how we exit is what `launchctl print` will show.
 	Ok(exit_like(status))
+}
+
+/// Tells the client, if there still is one.
+fn report(client: Option<&UnixStream>, report: &Report) {
+	if let Some(client) = client {
+		// It may well have left, which is fine.
+		let _ = protocol::send(client, report, &[]);
+	}
+}
+
+/// With a client to tell, leaves nothing behind. Without one, the failure is like any
+/// other: logged, and visible on the unit unless it's to be collected.
+fn fail_to_start(
+	client: Option<UnixStream>,
+	service: &str,
+	spec: &JobSpec,
+	message: String,
+) -> Result<ExitCode, String> {
+	if client.is_some() {
+		// Unloaded first, so that if that fails too it can be said along with the rest.
+		let message = match launchd::bootout(service) {
+			Ok(()) => message,
+			Err(e) => format!("{message}\nand its unit couldn't be removed: {e}"),
+		};
+		report(client.as_ref(), &Report::Failed(message));
+		return Ok(ExitCode::FAILURE);
+	}
+
+	if spec.remove_on_failure {
+		eprintln!("launchd-run: {message}");
+		launchd::bootout(service)?;
+		return Ok(ExitCode::FAILURE);
+	}
+	Err(message)
+}
+
+/// Returns false if a signal asked us to stop first.
+fn sleep_unless_stopped(delay: Duration, signals: &Signals) -> Result<bool, String> {
+	// `None` for a delay too long to express as a point in time.
+	let until = Instant::now().checked_add(delay);
+	loop {
+		let remaining = until.map(|until| until.saturating_duration_since(Instant::now()));
+		if remaining == Some(Duration::ZERO) {
+			return Ok(true);
+		}
+		sys::wait_ready(&[signals.descriptor()], &[], remaining).map_err(|e| format!("cannot sleep: {e}"))?;
+		// SIGHUP and the rest mean things to a running command, which there isn't yet.
+		if signals.drain().iter().any(|&signal| matches!(signal, SIGINT | SIGQUIT | SIGTERM)) {
+			return Ok(false);
+		}
+	}
+}
+
+fn check_working_directory(spec: &JobSpec) -> Result<(), String> {
+	let directory = spec.working_directory.display();
+	if !spec.working_directory.is_dir() {
+		return Err(format!("working directory {directory} is not a directory"));
+	}
+	sys::check_access(&spec.working_directory, libc::X_OK)
+		.map_err(|e| format!("cannot enter working directory {directory}: {e}"))
 }
 
 /// What to hand setrlimit(2) for each limit asked for, given the ones we have, which the
@@ -126,14 +191,8 @@ fn cannot_run(spec: &JobSpec, error: &io::Error) -> String {
 /// Takes the client's descriptors by value, so that our copies are closed once the command
 /// has them. Holding on to them would keep the far end of a pipeline from seeing EOF.
 fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
-	let directory = spec.working_directory.display();
-
 	// Checked separately, because exec errors don't say which of the two was the problem.
-	if !spec.working_directory.is_dir() {
-		return Err(format!("working directory {directory} is not a directory"));
-	}
-	sys::check_access(&spec.working_directory, libc::X_OK)
-		.map_err(|e| format!("cannot enter working directory {directory}: {e}"))?;
+	check_working_directory(spec)?;
 
 	let mut command = Command::new(&spec.program);
 	command

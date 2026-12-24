@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -14,6 +15,10 @@ pub struct Cli {
 	/// Wait for the command to finish, and exit with its status
 	#[arg(long)]
 	pub wait: bool,
+
+	/// Run the command after this long, such as 30s, 5min or "1h 30m"
+	#[arg(long, value_name = "DURATION", value_parser = duration, conflicts_with_all = ["wait", "pipe", "pty"])]
+	pub on_active: Option<Duration>,
 
 	/// Connect the command to our stdin, stdout and stderr, and wait for it
 	#[arg(short = 'P', long)]
@@ -66,4 +71,56 @@ pub struct Cli {
 	/// The command to run, and its arguments
 	#[arg(required = true, trailing_var_arg = true, value_name = "COMMAND")]
 	pub command: Vec<OsString>,
+}
+
+/// A subset of the time spans in systemd.time(7).
+fn duration(text: &str) -> Result<Duration, String> {
+	let mut total = Duration::ZERO;
+	let mut rest = text.trim();
+	if rest.is_empty() {
+		return Err("expected a duration".to_string());
+	}
+
+	while !rest.is_empty() {
+		let after_number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+		let number: u64 = rest[..rest.len() - after_number.len()]
+			.parse()
+			.map_err(|_| format!("expected a whole number at {rest:?}"))?;
+
+		let after_number = after_number.trim_start();
+		let after_unit = after_number.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+		let milliseconds = match &after_number[..after_number.len() - after_unit.len()] {
+			"ms" | "msec" => 1,
+			"" | "s" | "sec" | "second" | "seconds" => 1000,
+			"m" | "min" | "minute" | "minutes" => 60 * 1000,
+			"h" | "hr" | "hour" | "hours" => 60 * 60 * 1000,
+			"d" | "day" | "days" => 24 * 60 * 60 * 1000,
+			"w" | "week" | "weeks" => 7 * 24 * 60 * 60 * 1000,
+			unit => return Err(format!("unknown time unit {unit:?}")),
+		};
+
+		total = number
+			.checked_mul(milliseconds)
+			.and_then(|milliseconds| total.checked_add(Duration::from_millis(milliseconds)))
+			.ok_or("that's too long")?;
+		rest = after_unit.trim_start();
+	}
+
+	Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_time_spans() {
+		assert_eq!(duration("90"), Ok(Duration::from_secs(90)));
+		assert_eq!(duration("500ms"), Ok(Duration::from_millis(500)));
+		assert_eq!(duration("1h 30min"), Ok(Duration::from_secs(5400)));
+		assert_eq!(duration("1d2h3m4s"), Ok(Duration::from_secs(93_784)));
+		for bad in ["", "s", "1.5s", "-1", "1M", "5 fortnights", "18446744073709551615w"] {
+			assert!(duration(bad).is_err(), "{bad:?}");
+		}
+	}
 }

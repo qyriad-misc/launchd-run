@@ -86,7 +86,9 @@ pub fn wait_ready(read: &[RawFd], write: &[RawFd], timeout: Option<Duration>) ->
 		// select overwrites all of these, so they're rebuilt for each attempt.
 		(readable, writable) = (set_of(read), set_of(write));
 		let mut limit = timeout.map(|timeout| libc::timeval {
-			tv_sec: timeout.as_secs() as libc::time_t,
+			// select rejects timeouts over 100,000,000 seconds. Waking early once a year
+			// is harmless.
+			tv_sec: timeout.as_secs().min(365 * 24 * 60 * 60) as libc::time_t,
 			tv_usec: timeout.subsec_micros() as libc::suseconds_t,
 		});
 		let limit = limit.as_mut().map_or(ptr::null_mut(), |limit| limit as *mut _);
