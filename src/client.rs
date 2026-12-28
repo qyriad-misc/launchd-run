@@ -226,13 +226,10 @@ fn signal_before_report(signals: &Signals, supervisor: &UnixStream) -> io::Resul
 /// Gives up on a command that hasn't been reported started: unloads its unit, so that it
 /// doesn't run, and dies of the signal that asked for that.
 fn cancel(service: &str, signal: c_int) -> ExitCode {
-	if let Err(e) = launchd::bootout(service) {
-		// The supervisor unloads its unit too if it sees us leave, and may have won.
-		launchd::wait_until_unloaded(service);
-		if !matches!(launchd::is_loaded(service), Ok(false)) {
-			note!("launchd-run: {e}");
-			note!("Remove the unit with: launchctl bootout {service}");
-		}
+	// The supervisor unloads its unit too if it sees us leave, and may win.
+	if let Err(e) = launchd::unload(service) {
+		note!("launchd-run: {e}");
+		note!("Remove the unit with: launchctl bootout {service}");
 	}
 	sys::die_by_signal(signal);
 	ExitCode::from(128 + signal as u8)

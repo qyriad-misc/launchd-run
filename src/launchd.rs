@@ -99,6 +99,19 @@ pub fn bootout(service: &str) -> Result<(), String> {
 	checked("bootout", output).map(drop)
 }
 
+/// `bootout`, for a unit that may be on its way out already: what matters is that it ends
+/// up unloaded.
+pub fn unload(service: &str) -> Result<(), String> {
+	bootout(service).or_else(|error| {
+		// Someone else may be unloading it, which fails ours while theirs is under way.
+		wait_until_unloaded(service);
+		match is_loaded(service) {
+			Ok(false) => Ok(()),
+			_ => Err(error),
+		}
+	})
+}
+
 fn run(arguments: &[&OsStr]) -> Result<Output, String> {
 	Command::new(LAUNCHCTL)
 		.args(arguments)
