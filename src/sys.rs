@@ -457,9 +457,17 @@ pub fn other_members(of: Members) -> Vec<pid_t> {
 	pids
 }
 
+/// The caller mustn't be in the process group, if it's one of those.
 pub fn signal_other_members(of: Members, signal: c_int) {
-	for pid in other_members(of) {
-		send_signal(pid, signal);
+	match of {
+		Members::Group(group) => {
+			// All in one go: listing them and then signalling each would miss any that was
+			// started in between.
+			unsafe { libc::killpg(group, signal) };
+			// Which doesn't say whether some of them weren't ours to signal.
+			other_members(of).into_iter().for_each(|pid| send_signal(pid, 0));
+		},
+		Members::Session(_) => other_members(of).into_iter().for_each(|pid| send_signal(pid, signal)),
 	}
 }
 
