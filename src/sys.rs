@@ -317,12 +317,11 @@ pub fn send_signal(pid: pid_t, signal: c_int) {
 	}
 }
 
-/// Reaps `pid` if it has exited, returning its wait status and resource usage.
-pub fn try_wait(pid: pid_t) -> io::Result<Option<(c_int, libc::rusage)>> {
+/// Reaps `pid` if it has exited, returning its wait status.
+pub fn try_wait(pid: pid_t) -> io::Result<Option<c_int>> {
 	let mut status = 0;
-	let mut usage: libc::rusage = unsafe { mem::zeroed() };
-	let reaped = retry(|| unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) })?;
-	Ok((reaped == pid).then_some((status, usage)))
+	let reaped = retry(|| unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) })?;
+	Ok((reaped == pid).then_some(status))
 }
 
 /// The processes that make up a unit, as nearly as macOS can tell us without cgroups.

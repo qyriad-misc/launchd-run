@@ -256,7 +256,6 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 /// Unless it has a terminal of its own, the command shares our process group, so that
 /// even if we're killed outright, launchd still sends it a SIGTERM.
 fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> Result<Outcome, String> {
-	// wait4 instead of `Child::wait`, which can't report resource usage.
 	let pid = child.id() as pid_t;
 	let members = match spec.stdio {
 		StdioTarget::Terminal => Members::Session(pid),
@@ -266,7 +265,7 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 	let mut stop_by: Option<Instant> = None;
 	let mut killed = false;
 
-	let (wait_status, usage) = loop {
+	let wait_status = loop {
 		if let Some(exited) = sys::try_wait(pid).map_err(|e| format!("cannot wait for the command: {e}"))? {
 			break exited;
 		}
@@ -303,14 +302,7 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 		terminate_leftovers(members, kill_at);
 	}
 
-	let time = |spent: libc::timeval| Duration::new(spent.tv_sec as u64, spent.tv_usec as u32 * 1000);
-	Ok(Outcome {
-		ending: Ending::from_wait_status(wait_status),
-		runtime,
-		cpu_time: time(usage.ru_utime) + time(usage.ru_stime),
-		// Darwin reports this in bytes, unlike Linux's kibibytes.
-		peak_memory: usage.ru_maxrss as u64,
-	})
+	Ok(Outcome { ending: Ending::from_wait_status(wait_status), runtime })
 }
 
 /// What systemd does with the rest of a unit's cgroup once the main process is gone.

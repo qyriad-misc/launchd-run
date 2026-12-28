@@ -145,10 +145,6 @@ pub struct FinishReport {
 pub struct Outcome {
 	pub ending: Ending,
 	pub runtime: Duration,
-	/// User and system time of the main process and the children it waited for.
-	pub cpu_time: Duration,
-	/// Peak resident size of the largest single one of those processes.
-	pub peak_memory: u64,
 }
 
 /// How a command came to an end.

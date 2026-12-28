@@ -83,8 +83,8 @@ Running a unit as another user isn't supported.
 The job that launchd starts is `launchd-run` itself, as a supervisor. The client listens on a
 private Unix socket, loads the job with `launchctl bootstrap`, and hands the supervisor the
 command, its environment, and (for `--pipe` and `--pty`) the file descriptors. None of that is
-written to disk. The supervisor runs the command, reports its exit status and resource usage,
-kills what it left behind, and unloads its own job.
+written to disk. The supervisor runs the command, reports its exit status, kills what it left
+behind, and unloads its own job.
 
 The `-p` keys that are about your command rather than the job, such as `EnvironmentVariables` and
 the resource limits, aren't given to launchd either. The supervisor applies them to the command

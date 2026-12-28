@@ -267,12 +267,8 @@ fn summary(outcome: &Outcome) -> String {
 	format!(
 		"Finished with result: {result}\n\
 		 Main process terminated with: {terminated}\n\
-		 Service runtime: {:.3}s\n\
-		 CPU time consumed: {:.3}s\n\
-		 Peak memory of largest process: {:.1}M\n",
+		 Service runtime: {:.3}s\n",
 		outcome.runtime.as_secs_f64(),
-		outcome.cpu_time.as_secs_f64(),
-		outcome.peak_memory as f64 / f64::from(1 << 20),
 	)
 }
 

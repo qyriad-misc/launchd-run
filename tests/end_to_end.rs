@@ -582,8 +582,8 @@ fn what_wait_reports_about_a_unit_that_cannot_be_removed() {
 	report(&mut supervisor, r#"{"Started":{"supervisor_pid":99999999}}"#);
 	report(
 		&mut supervisor,
-		r#"{"outcome":{"ending":{"Exited":0},"runtime":{"secs":1,"nanos":500000000},
-			"cpu_time":{"secs":0,"nanos":250000000},"peak_memory":3145728},"cleanup_error":"launchctl got stuck"}"#,
+		r#"{"outcome":{"ending":{"Exited":0},"runtime":{"secs":1,"nanos":500000000}},
+			"cleanup_error":"launchctl got stuck"}"#,
 	);
 	drop(supervisor);
 
@@ -593,8 +593,6 @@ fn what_wait_reports_about_a_unit_that_cannot_be_removed() {
 	for expected in [
 		"Finished with result: success\n",
 		"Service runtime: 1.500s\n",
-		"CPU time consumed: 0.250s\n",
-		"Peak memory of largest process: 3.0M\n",
 		"its unit couldn't be removed: launchctl got stuck\n",
 		"Remove it with: launchctl bootout ",
 	] {
@@ -604,20 +602,15 @@ fn what_wait_reports_about_a_unit_that_cannot_be_removed() {
 
 #[test]
 #[ignore = "talks to the real launchd"]
-fn wait_measures_what_the_command_used() {
+fn wait_says_how_long_the_command_ran() {
 	let unit = Unit::new("figures");
 
 	let output = unit.run(&["--wait", "sleep", "0.5"]);
 
 	let stderr = stderr(&output);
-	let figure = |name: &str| -> f64 {
-		let value = stderr.lines().find_map(|line| line.strip_prefix(name)).expect(name);
-		value.trim_end_matches(['s', 'M']).parse().unwrap()
-	};
-	assert!((0.5..20.0).contains(&figure("Service runtime: ")), "{stderr}");
-	assert!(figure("CPU time consumed: ") < 0.5, "{stderr}");
-	// In mebibytes, not the bytes or kibibytes it might be taken for.
-	assert!((0.1..100.0).contains(&figure("Peak memory of largest process: ")), "{stderr}");
+	let runtime = stderr.lines().find_map(|line| line.strip_prefix("Service runtime: ")).expect("a runtime");
+	let runtime: f64 = runtime.trim_end_matches('s').parse().unwrap();
+	assert!((0.5..20.0).contains(&runtime), "{stderr}");
 }
 
 /// A job in the user's background domain sees what an SSH login would, and `launchd-run`
@@ -645,7 +638,7 @@ fn works_from_a_background_session() {
 
 	let said = || fs::read_to_string(&log).unwrap_or_default();
 	// launchd can be slow to get to a background job on a busy machine.
-	wait_up_to(HUNG, "launchd-run finishes", || said().contains("Peak memory"));
+	wait_up_to(HUNG, "launchd-run finishes", || said().contains("Service runtime"));
 	assert!(said().contains(&format!("({domain}/{})", inner.name)), "{}", said());
 	assert!(said().contains("Finished with result: success"), "{}", said());
 	assert_eq!(inner.log(), "from inside\n");
