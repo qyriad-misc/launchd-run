@@ -3,7 +3,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -24,16 +24,13 @@ use crate::protocol::{self, Ending, FinishReport, JobSpec, Outcome, StartReport,
 use crate::sys::{self, Signals};
 use crate::{supervisor, tty};
 
-/// How long launchd gets to start the supervisor. This is for jobs that are never going
+/// How long launchd gets to start the job. This is for jobs that are never going
 /// to connect, so it's generous: a busy machine can take a long while to get to one.
 /// It's also systemd's default for starting a unit.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// launchd's own default for `ExitTimeOut`, as of macOS 27.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The supervisor has to get its SIGKILLs in before launchd kills the supervisor itself.
-pub const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
 /// What the job definition is called, next to the socket.
 pub const PLIST_NAME: &str = "job.plist";
@@ -54,8 +51,10 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 	}
 
 	let properties = properties(&cli)?;
-	let spec = job_spec(&cli, domain, &properties)?;
+	let name_lock = lock_path(domain, &unit)?;
+	let spec = job_spec(&cli, domain, &properties, name_lock.clone())?;
 	check_redirections(&properties)?;
+	wait_for_last_supervisor(&name_lock, &unit, cli.quiet)?;
 	// Until the command starts, a signal cancels it. After that, if we're attached to it
 	// we're part of its pipeline, and what's sent to us is passed on.
 	let mut caught = vec![SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2];
@@ -297,7 +296,7 @@ fn current_directory() -> Result<PathBuf, String> {
 	env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))
 }
 
-fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpec, String> {
+fn job_spec(cli: &Cli, domain: Domain, properties: &Properties, name_lock: PathBuf) -> Result<JobSpec, String> {
 	if properties.working_directory.is_some() && (cli.same_dir || cli.working_directory.is_some()) {
 		return Err("the working directory is given twice".to_string());
 	}
@@ -358,6 +357,7 @@ fn job_spec(cli: &Cli, domain: Domain, properties: &Properties) -> Result<JobSpe
 		abandon_process_group: properties.abandon_process_group,
 		stdio,
 		delay: cli.on_active,
+		name_lock,
 	})
 }
 
@@ -447,6 +447,36 @@ fn log_path(domain: Domain, unit: &str) -> Result<PathBuf, String> {
 	Ok(directory.join(format!("{unit}.log")))
 }
 
+/// What a unit's supervisor holds locked, next to its default log. Named for the service,
+/// since the same name in another domain is another unit.
+fn lock_path(domain: Domain, unit: &str) -> Result<PathBuf, String> {
+	let name = domain.service(unit).replace('/', ".");
+	Ok(log_path(domain, unit)?.with_file_name(format!("{name}.lock")))
+}
+
+/// launchd lets go of a unit's name as soon as its command has gone, while the supervisor
+/// may still be clearing up, and may yet remove the unit by name. So before reusing the
+/// name, we wait for it to finish.
+fn wait_for_last_supervisor(lock: &Path, unit: &str, quiet: bool) -> Result<(), String> {
+	let cannot = |e: io::Error| format!("cannot lock {}: {e}", lock.display());
+	let file = match File::open(lock) {
+		Ok(file) => file,
+		// Supervisors remove theirs on the way out.
+		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+		Err(e) => return Err(cannot(e)),
+	};
+	match file.try_lock() {
+		Ok(()) => Ok(()),
+		Err(TryLockError::WouldBlock) => {
+			if !quiet {
+				note!("Waiting for the last {unit} to finish stopping");
+			}
+			file.lock().map_err(cannot)
+		},
+		Err(TryLockError::Error(e)) => Err(cannot(e)),
+	}
+}
+
 fn job_plist(
 	domain: Domain,
 	unit: &str,
@@ -477,8 +507,7 @@ fn job_plist(
 	job.insert("StandardOutPath".to_string(), text(log)?);
 	job.insert("StandardErrorPath".to_string(), text(log)?);
 
-	let exit_timeout = (spec.stop_timeout + STOP_TIMEOUT_MARGIN).as_secs();
-	job.insert("ExitTimeOut".to_string(), Value::Integer(exit_timeout as i64));
+	job.insert("ExitTimeOut".to_string(), Value::Integer(spec.stop_timeout.as_secs() as i64));
 
 	if let Some(session_type) = domain.session_type() {
 		job.insert("LimitLoadToSessionType".to_string(), session_type.into());

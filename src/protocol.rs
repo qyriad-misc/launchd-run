@@ -40,6 +40,8 @@ pub struct JobSpec {
 	pub stdio: StdioTarget,
 	/// Wait this long before starting the command.
 	pub delay: Option<Duration>,
+	/// Held locked by the supervisor while it may still act on the unit by name.
+	pub name_lock: PathBuf,
 }
 
 /// A resource launchd.plist(5) can limit.

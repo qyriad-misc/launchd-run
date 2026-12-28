@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::client::STOP_TIMEOUT_MARGIN;
 use crate::plist::{self, Dictionary, Value};
 use crate::protocol::{Limit, Resource};
 
@@ -82,15 +81,15 @@ fn refusal(key: &str) -> Option<&'static str> {
 			"launch triggers aren't supported; for a delay, use --on-active"
 		},
 		"LimitLoadToSessionType" => "it follows from --user or --system",
-		// The supervisor would become that user too, and couldn't do its job.
+		// launchd-run would become that user too, and couldn't take the job from the client.
 		"UserName" | "GroupName" | "InitGroups" => "running as another user isn't supported yet",
-		"RootDirectory" => "it would also chroot launchd-run's supervisor, which then couldn't start",
-		"EnableTransactions" | "EnablePressuredExit" | "WaitForDebugger" => {
-			"it would apply to launchd-run's supervisor rather than to your command"
-		},
+		"RootDirectory" => "it would chroot launchd-run too, which then couldn't start",
+		"WaitForDebugger" => "it would stop launchd-run before it got as far as your command",
 		"AssociatedBundleIdentifiers" | "BundleProgram" | "Disabled" | "EnableGlobbing" | "HopefullyExitsFirst"
 		| "HopefullyExitsLast" | "LimitLoadFromHardware" | "LimitLoadFromHosts" | "LimitLoadToHardware"
-		| "LimitLoadToHosts" | "ServiceIPC" | "TimeOut" => "it has no use for a transient job",
+		| "LimitLoadToHosts" | "ServiceIPC" | "TimeOut" | "EnableTransactions" | "EnablePressuredExit" => {
+			"it has no use for a transient job"
+		},
 		_ => return None,
 	})
 }
@@ -226,14 +225,15 @@ fn resource_limit(key: &str, member: Option<&str>, value: &str) -> Result<(Resou
 	Ok((resource, number.ok_or("expected a whole number")?))
 }
 
-/// The value of `ExitTimeOut`, which has to leave the supervisor time to do its own killing.
+/// The value of `ExitTimeOut`.
 fn exit_timeout(value: &str) -> Result<u32, String> {
-	let longest = LAUNCHD_LONGEST_EXIT_TIMEOUT - STOP_TIMEOUT_MARGIN.as_secs();
+	let longest = LAUNCHD_LONGEST_EXIT_TIMEOUT;
 	match value.parse::<u64>() {
 		Ok(0) => Err("launchd.plist(5) says 0 means no limit, but launchd then kills the unit at once \
 			(as of macOS 27)".to_string()),
-		Ok(seconds) if seconds > longest => Err(format!("the most is {longest}: launchd gives a job no more than \
-			{LAUNCHD_LONGEST_EXIT_TIMEOUT} seconds to stop, and launchd-run needs some of them")),
+		Ok(seconds) if seconds > longest => {
+			Err(format!("the most is {longest}: launchd gives no job longer than that to stop"))
+		},
 		Ok(seconds) => Ok(seconds as u32),
 		Err(_) => Err("expected a number of seconds".to_string()),
 	}
@@ -326,7 +326,7 @@ mod tests {
 			("Nice.x=1", "has no members"),
 			("Nice=21", "-20 to 20"),
 			("ExitTimeOut=0", "kills the unit at once"),
-			("ExitTimeOut=56", "the most is 55"),
+			("ExitTimeOut=61", "the most is 60"),
 			("Umask=22", "leading 0"),
 			("ProcessType=Fast", "Interactive"),
 			("processtype=Background", "did you mean ProcessType?"),

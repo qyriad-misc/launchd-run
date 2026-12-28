@@ -1,43 +1,49 @@
-//! The process launchd actually starts. It runs the command as its child and looks
-//! after it in the ways launchd doesn't: reporting back, killing leftovers for real,
-//! and unloading the job once it's done.
+//! What launchd actually starts. It takes the job from the client, forks the supervisor,
+//! and then becomes the command, so that the command is launchd's own job process, with
+//! launchd-run nowhere among its ancestors. That matters because macOS shows a process
+//! with an ad-hoc signed ancestor less of the network (as of macOS 27, `arp -an` comes
+//! back empty), and locally built programs, this one included, are signed that way.
+//!
+//! The supervisor stands beside the command rather than above it, looking after it in the
+//! ways launchd doesn't: reporting back, killing leftovers for real, and unloading the job
+//! once it's done.
 
 use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::mem;
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{self, Child, Command, ExitCode};
+use std::process::{self, Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use libc::{
-	SIGALRM, SIGCHLD, SIGCONT, SIGHUP, SIGINFO, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
-	c_int, pid_t,
+	SIGALRM, SIGCONT, SIGHUP, SIGINFO, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t,
 };
 use serde::Serialize;
 
 use crate::client::PLIST_NAME;
 use crate::launchd;
 use crate::protocol::{self, Ending, FinishReport, JobSpec, Outcome, StartReport, StdioTarget};
-use crate::sys::{self, Members, Signals};
+use crate::sys::{self, ExitWatch, Forked, Members, Signals};
 
 pub const SUBCOMMAND: &str = "__supervise";
+
+/// What the supervisor passes on to the command. While a delayed one is waiting, only
+/// those that ask it to stop mean anything.
+const PASSED_ON: [c_int; 10] =
+	[SIGALRM, SIGCONT, SIGHUP, SIGINFO, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH];
 
 pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 	let [socket, service] = arguments else {
 		return Err(format!("{SUBCOMMAND} is only for launchd to use"));
 	};
 	let service = service.to_str().ok_or("the service target isn't UTF-8")?;
-
-	// Before anything else, so a `launchctl bootout` can't catch us unprepared.
-	// Everything but SIGCHLD gets passed on to the command.
-	let signals = Signals::catch(&[
-		SIGCHLD, SIGALRM, SIGCONT, SIGHUP, SIGINFO, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
-	])
-	.map_err(|e| format!("cannot set up signal handling: {e}"))?;
 
 	let client = match UnixStream::connect(socket) {
 		Ok(client) => client,
@@ -68,42 +74,144 @@ pub fn main(arguments: &[OsString]) -> Result<ExitCode, String> {
 		},
 	};
 
-	// Nobody stays around for a delayed command, so it's reported right away.
 	let mut client = Some(client);
 	if let Some(delay) = spec.delay {
 		if let Err(message) = check_working_directory(&spec).and_then(|()| resource_limits(&spec).map(drop)) {
 			return fail_to_start(client, service, &spec, message);
 		}
+		// Until the command takes over, a `launchctl bootout` mustn't just kill us.
+		let signals = Signals::catch(&PASSED_ON).map_err(|e| format!("cannot set up signal handling: {e}"))?;
+		// Nobody stays around for a delayed command, so it's reported right away.
 		report(client.take().as_ref(), &StartReport::Scheduled { delay });
 
-		if !sleep_unless_stopped(delay, &signals)? {
+		// Handing the signals back turns up any that arrived at the last moment.
+		if !sleep_unless_stopped(delay, &signals)? || signals.release().into_iter().any(asks_to_stop) {
 			// If it's `launchctl bootout` stopping us, the job is already on its way out.
 			let _ = launchd::bootout(service);
 			return Ok(ExitCode::SUCCESS);
 		}
 	}
 
-	let started = Instant::now();
-	let child = match spawn(&spec, descriptors) {
-		Ok(child) => child,
-		Err(message) => return fail_to_start(client, service, &spec, message),
+	// Taken now, so that it's held from before the command runs; the supervisor inherits it.
+	let claim = match NameClaim::take(&spec.name_lock) {
+		Ok(claim) => claim,
+		Err(e) => {
+			let message = format!("cannot lock {}: {e}", spec.name_lock.display());
+			return fail_to_start(client, service, &spec, message);
+		},
 	};
+	let (job, group) = (process::id() as pid_t, sys::process_group());
+	let (mut link, supervisors_link) =
+		UnixStream::pair().map_err(|e| format!("cannot make a pair of sockets: {e}"))?;
+	match sys::fork_orphan() {
+		Ok(Forked::Orphan) => {
+			drop(link);
+			// The command's alone: holding them would keep a pipeline from seeing EOF.
+			drop(descriptors);
+			return supervise(job, group, supervisors_link, client, service, &spec, claim);
+		},
+		Ok(Forked::Original) => {
+			drop((supervisors_link, client));
+			// The supervisor's to give up. Our hold on it goes when we exec.
+			mem::forget(claim);
+		},
+		Err(e) => return fail_to_start(client, service, &spec, format!("cannot fork the supervisor: {e}")),
+	}
+
+	// It has to be watching us before we're something else.
+	if link.read_exact(&mut [0]).is_err() {
+		// It has said what's wrong, to whoever needed to know.
+		return Ok(ExitCode::FAILURE);
+	}
+	// By now our output may be the client's, so it's for the supervisor to say what's wrong.
+	let failure = become_command(&spec, descriptors);
+	link.write_all(failure.as_bytes()).map_err(|e| format!("{failure}\nand the supervisor wasn't listening: {e}"))?;
+	// Exiting is what shows the unit as failed, so the reason should be in its log by then.
+	// The supervisor hangs up once it's there.
+	let _ = link.shutdown(Shutdown::Write).and_then(|()| link.read_to_end(&mut Vec::new()));
+	Ok(ExitCode::FAILURE)
+}
+
+/// Looks after the command, which the job process at the far end of `link` is about to
+/// become.
+fn supervise(
+	job: pid_t,
+	group: pid_t,
+	mut link: UnixStream,
+	client: Option<UnixStream>,
+	service: &str,
+	spec: &JobSpec,
+	claim: NameClaim,
+) -> Result<ExitCode, String> {
+	let (signals, exit) = match stand_aside_and_watch(job) {
+		Ok(watching) => watching,
+		Err(message) => return fail_to_start(client, service, spec, message),
+	};
+	// The command starts as soon as the job hears from us. If the job is already gone,
+	// `exit` will say so.
+	let started = Instant::now();
+	let _ = link.write_all(&[0]);
+
+	// A successful exec closes the job's end; a failed one says why first. An error here
+	// would mean the job died, which `exit` tells us about too.
+	let mut failure = String::new();
+	let _ = link.read_to_string(&mut failure);
+	if !failure.is_empty() {
+		return fail_to_start(client, service, spec, failure);
+	}
 	report(client.as_ref(), &StartReport::Started { supervisor_pid: process::id() as pid_t });
 
-	let outcome = wait(&child, &spec, &signals, started)?;
-	let ending = outcome.ending;
+	let members = match spec.stdio {
+		StdioTarget::Terminal => Members::Session(job),
+		StdioTarget::Log | StdioTarget::Client => Members::Group(group),
+	};
+	let outcome = wait(members, spec, &signals, &exit, started)?;
 
-	let remove = spec.removes_after(ending);
-	// launchd sends us SIGTERM while doing this, which we've already arranged to survive.
-	let cleanup_error = remove.then(|| launchd::bootout(service).err()).flatten();
+	let remove = spec.removes_after(outcome.ending);
+	let cleanup_error = remove.then(|| launchd::unload(service).err()).flatten();
 	// The command's fate gets reported either way.
 	if let Some(error) = &cleanup_error {
 		eprintln!("launchd-run: {error}");
 	}
+	// We're through with the unit's name, which the client may want again right away.
+	drop(claim);
 	report(client.as_ref(), &FinishReport { outcome, cleanup_error });
+	Ok(ExitCode::SUCCESS)
+}
 
-	// If the unit stays loaded, how we exit is what `launchctl print` will show.
-	Ok(exit_like(ending))
+/// A lock on the unit's name, held while its supervisor may still act on it. launchd
+/// lets the name go as soon as the command exits, but launchd-run waits for this before
+/// using it again. Dropping it removes the file.
+#[derive(Debug)]
+struct NameClaim<'a> {
+	path: &'a Path,
+	_lock: File,
+}
+
+impl<'a> NameClaim<'a> {
+	fn take(path: &'a Path) -> io::Result<Self> {
+		let lock = File::options().write(true).create(true).truncate(false).open(path)?;
+		// launchd-run has to be able to open it, whatever `-p Umask=` says.
+		lock.set_permissions(Permissions::from_mode(0o600))?;
+		lock.lock()?;
+		Ok(Self { path, _lock: lock })
+	}
+}
+
+impl Drop for NameClaim<'_> {
+	fn drop(&mut self) {
+		if let Err(e) = fs::remove_file(self.path) {
+			eprintln!("launchd-run: cannot remove {}: {e}", self.path.display());
+		}
+	}
+}
+
+fn stand_aside_and_watch(job: pid_t) -> Result<(Signals, ExitWatch), String> {
+	// Out of the job's process group, so that what's sent to the command's passes us by.
+	sys::new_session().map_err(|e| format!("cannot give the supervisor a session: {e}"))?;
+	let signals = Signals::catch(&PASSED_ON).map_err(|e| format!("cannot set up signal handling: {e}"))?;
+	let exit = ExitWatch::new(job).map_err(|e| format!("cannot watch the command: {e}"))?;
+	Ok((signals, exit))
 }
 
 /// Unloads a unit that nobody is going to give a command, and removes what its
@@ -119,6 +227,8 @@ fn abandon(socket: &Path, service: &str) {
 			}
 		}
 	}
+	// We're the job, which unloading sends a SIGTERM, and we've still to say why.
+	sys::ignore_signal(SIGTERM);
 	if let Err(e) = launchd::bootout(service) {
 		eprintln!("launchd-run: {e}");
 	}
@@ -140,9 +250,11 @@ fn fail_to_start(
 	spec: &JobSpec,
 	message: String,
 ) -> Result<ExitCode, String> {
+	// We may be the job, which unloading sends a SIGTERM.
+	sys::ignore_signal(SIGTERM);
 	if client.is_some() {
 		// Unloaded first, so that if that fails too it can be said along with the rest.
-		let message = match launchd::bootout(service) {
+		let message = match launchd::unload(service) {
 			Ok(()) => message,
 			Err(e) => format!("{message}\nand its unit couldn't be removed: {e}"),
 		};
@@ -150,12 +262,12 @@ fn fail_to_start(
 		return Ok(ExitCode::FAILURE);
 	}
 
+	// Said here, not returned, so that it's said while the job still waits to hear it.
+	eprintln!("launchd-run: {message}");
 	if spec.remove_on_failure {
-		eprintln!("launchd-run: {message}");
-		launchd::bootout(service)?;
-		return Ok(ExitCode::FAILURE);
+		launchd::unload(service)?;
 	}
-	Err(message)
+	Ok(ExitCode::FAILURE)
 }
 
 /// Returns false if a signal asked us to stop first.
@@ -169,10 +281,14 @@ fn sleep_unless_stopped(delay: Duration, signals: &Signals) -> Result<bool, Stri
 		}
 		sys::wait_ready([Some(signals.descriptor())], [], remaining).map_err(|e| format!("cannot sleep: {e}"))?;
 		// SIGHUP and the rest mean things to a running command, which there isn't yet.
-		if signals.drain().iter().any(|&signal| matches!(signal, SIGINT | SIGQUIT | SIGTERM)) {
+		if signals.drain().into_iter().any(asks_to_stop) {
 			return Ok(false);
 		}
 	}
+}
+
+fn asks_to_stop(signal: c_int) -> bool {
+	matches!(signal, SIGINT | SIGQUIT | SIGTERM)
 }
 
 fn check_working_directory(spec: &JobSpec) -> Result<(), String> {
@@ -219,9 +335,15 @@ fn cannot_run(spec: &JobSpec, error: &io::Error) -> String {
 	message
 }
 
-/// Takes the client's descriptors by value, so that our copies are closed once the command
-/// has them. Holding on to them would keep the far end of a pipeline from seeing EOF.
-fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
+/// Replaces this process with the command, so only returns to say why that failed.
+fn become_command(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> String {
+	match command_for(spec, descriptors) {
+		Ok(mut command) => cannot_run(spec, &command.exec()),
+		Err(message) => message,
+	}
+}
+
+fn command_for(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Command, String> {
 	// Checked separately, because exec errors don't say which of the two was the problem.
 	check_working_directory(spec)?;
 
@@ -231,7 +353,6 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 		.args(&spec.arguments)
 		.envs(spec.environment.iter().map(|(name, value)| (name, value)))
 		.current_dir(&spec.working_directory);
-	sys::limit_resources(&mut command, resource_limits(spec)?);
 
 	let wrong_count = |received: Vec<OwnedFd>| format!("received {} descriptors", received.len());
 	match spec.stdio {
@@ -247,40 +368,38 @@ fn spawn(spec: &JobSpec, descriptors: Vec<OwnedFd>) -> Result<Child, String> {
 			sys::start_session_on_stdin(&mut command);
 		},
 	}
-
-	command.spawn().map_err(|e| cannot_run(spec, &e))
+	// Last, so that a low NPROC can't get in the way of setting up the session.
+	sys::limit_resources(&mut command, resource_limits(spec)?);
+	Ok(command)
 }
 
 /// Waits for the command to exit, passing our signals on, then cleans up after it.
 ///
-/// Unless it has a terminal of its own, the command shares our process group, so that
-/// even if we're killed outright, launchd still sends it a SIGTERM.
-fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> Result<Outcome, String> {
-	let pid = child.id() as pid_t;
-	let members = match spec.stdio {
-		StdioTarget::Terminal => Members::Session(pid),
-		StdioTarget::Log | StdioTarget::Client => Members::Group(sys::process_group()),
-	};
+/// Unless it has a terminal of its own, the command is in the process group launchd gave
+/// the job, so that even if we're killed outright, launchd still knows what to stop.
+fn wait(
+	members: Members,
+	spec: &JobSpec,
+	signals: &Signals,
+	exit: &ExitWatch,
+	started: Instant,
+) -> Result<Outcome, String> {
 	// Set once we've been asked to stop: when everything has to be gone by.
 	let mut stop_by: Option<Instant> = None;
 	let mut killed = false;
 
 	let wait_status = loop {
-		if let Some(exited) = sys::try_wait(pid).map_err(|e| format!("cannot wait for the command: {e}"))? {
-			break exited;
+		if let Some(status) = exit.status().map_err(|e| format!("cannot wait for the command: {e}"))? {
+			break status;
 		}
 
 		let timeout = stop_by.filter(|_| !killed).map(|at| at.saturating_duration_since(Instant::now()));
-		sys::wait_ready([Some(signals.descriptor())], [], timeout)
+		sys::wait_ready([Some(signals.descriptor()), Some(exit.descriptor())], [], timeout)
 			.map_err(|e| format!("cannot wait for signals: {e}"))?;
 
 		for signal in signals.drain() {
-			// SIGCHLD is just the wakeup for `try_wait` above.
-			if signal == SIGCHLD {
-				continue;
-			}
 			sys::signal_other_members(members, signal);
-			// SIGTERM is how launchd asks a job to stop, so it comes with a deadline.
+			// SIGTERM asks the unit to stop, so it comes with a deadline.
 			if signal == SIGTERM {
 				// A stopped process can't act on it until it's continued.
 				sys::signal_other_members(members, SIGCONT);
@@ -296,8 +415,7 @@ fn wait(child: &Child, spec: &JobSpec, signals: &Signals, started: Instant) -> R
 
 	let runtime = started.elapsed();
 	if !spec.abandon_process_group {
-		// A stop that's under way keeps its deadline: launchd is counting from when it
-		// asked, and kills us soon after.
+		// A stop that's under way keeps its deadline.
 		let kill_at = stop_by.unwrap_or_else(|| Instant::now() + spec.stop_timeout);
 		terminate_leftovers(members, kill_at);
 	}
@@ -322,17 +440,4 @@ fn terminate_leftovers(members: Members, kill_at: Instant) {
 		}
 		thread::sleep(Duration::from_millis(20));
 	}
-}
-
-/// Ends the supervisor the way the command ended.
-fn exit_like(ending: Ending) -> ExitCode {
-	// Re-raising a signal that dumps core would make macOS file a crash report against
-	// launchd-run, so only the quiet ones are passed on as signals.
-	const QUIET: [c_int; 8] = [SIGHUP, SIGINT, SIGKILL, libc::SIGPIPE, libc::SIGALRM, SIGTERM, SIGUSR1, SIGUSR2];
-	if let Ending::Signaled(signal) = ending
-		&& QUIET.contains(&signal)
-	{
-		sys::die_by_signal(signal);
-	}
-	ExitCode::from(ending.exit_code())
 }

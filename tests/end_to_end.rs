@@ -361,9 +361,18 @@ fn remain_after_exit_keeps_successful_units() {
 fn reports_commands_that_cannot_start() {
 	let unit = Unit::new("nostart");
 
+	// One that only exec can find fault with.
+	let script = unit.home.join("script");
+	fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
+	fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+	let script = script.to_str().unwrap();
+
 	for (arguments, message) in [
 		(vec!["no-such-command"], "command not found"),
 		(vec!["--working-directory=/nonexistent", "true"], "is not a directory"),
+		(vec![script], "is the interpreter on its #! line there?"),
+		// By then the command's session and terminal are already set up.
+		(vec!["--pty", script], "is the interpreter on its #! line there?"),
 	] {
 		let output = unit.run(&arguments);
 		assert!(!output.status.success());
@@ -446,6 +455,97 @@ fn wait_passes_on_the_exit_status() {
 	assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
 	assert!(stderr(&output).contains("Finished with result: exit-code"), "{}", stderr(&output));
 	assert!(stderr(&output).contains("Main process terminated with: status=7"), "{}", stderr(&output));
+}
+
+/// macOS shows a process less of the network if any of its ancestors is ad-hoc signed, as
+/// launchd-run may well be, so the command mustn't have it for one.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn the_commands_parent_is_launchd() {
+	// The three ways of getting to the command, which differ in what happens just before.
+	for (tag, options) in [("parent", &["--wait"][..]), ("parent-pty", &["--pty"]), ("parent-late", &["--on-active=1s"])] {
+		let unit = Unit::new(tag);
+
+		let output = unit.run(&[options, &["sh", "-c", "echo $PPID"]].concat());
+		assert!(output.status.success(), "{tag}: {}", stderr(&output));
+
+		wait_until("the unit is done with", || !unit.is_loaded());
+		let printed = String::from_utf8_lossy(&output.stdout).into_owned() + &unit.log();
+		assert_eq!(printed.trim(), "1", "{tag}");
+	}
+}
+
+/// A command that waits for all of its children mustn't find one it didn't start.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn the_command_starts_with_no_children() {
+	// waitpid(2) says -1 when there's nothing to wait for, even a child still running.
+	let count = ["/usr/bin/perl", "-MPOSIX", "-e", "print waitpid(-1, WNOHANG), qq(\\n)"];
+
+	for (tag, mode) in [("childless", "--wait"), ("childless-pty", "--pty")] {
+		let unit = Unit::new(tag);
+
+		let output = unit.run(&[&[mode][..], &count].concat());
+		assert!(output.status.success(), "{tag}: {}", stderr(&output));
+		let printed = String::from_utf8_lossy(&output.stdout).into_owned() + &unit.log();
+		assert_eq!(printed.trim(), "-1", "{tag}");
+	}
+}
+
+/// The kernel always tells a parent how its child exited, but the supervisor isn't one,
+/// and a setuid program is one it couldn't have asked about.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn wait_reports_how_a_setuid_command_exited() {
+	assert_ne!(fs::metadata("/bin/ps").unwrap().permissions().mode() & 0o4000, 0, "ps is no longer setuid");
+	let unit = Unit::new("setuid");
+
+	let output = unit.run(&["--wait", "/bin/ps", "--nonsense"]);
+	assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+/// launchd lets go of a unit's name as soon as its command has gone, while the supervisor
+/// may still be clearing up, and it removes units by name.
+#[test]
+#[ignore = "talks to the real launchd"]
+fn a_unit_outlasts_its_predecessors_supervisor() {
+	let unit = Unit::new("successor");
+
+	// A child ignoring SIGTERM keeps the supervisor busy until the stop timeout.
+	let script = r#"(trap "" TERM; exec sleep 60) & echo $!; wait"#;
+	assert!(unit.run(&["--collect", "-p", "ExitTimeOut=4", "sh", "-c", script]).status.success());
+	wait_until("the command is up", || unit.log().ends_with('\n'));
+	let leftover = unit.log().trim().to_string();
+	let _sleep = Stray(&leftover);
+	launchctl(&["bootout", &unit.service()]);
+	// launchctl may return before launchd is quite done.
+	wait_until("launchd lets go of the name", || !unit.is_loaded());
+
+	let output = unit.run(&["--collect", "sleep", "60"]);
+	assert!(output.status.success(), "{}", stderr(&output));
+	assert!(stderr(&output).contains("finish stopping"), "{}", stderr(&output));
+	// Nothing of the first unit is left to interfere with the second.
+	assert!(!is_running(&leftover));
+	assert!(unit.is_loaded());
+}
+
+#[test]
+#[ignore = "talks to the real launchd"]
+fn no_supervisor_outlives_its_unit() {
+	let unit = Unit::new("leaver");
+
+	assert!(unit.run(&["--wait", "true"]).status.success());
+
+	let pattern = format!("__supervise .*/{}$", unit.name);
+	let supervising = || Command::new("/usr/bin/pgrep").args(["-f", &pattern]).output().unwrap().status.success();
+	wait_until("the supervisor leaves", || !supervising());
+	let logs = unit.log_path().parent().unwrap().to_path_buf();
+	let locks: Vec<PathBuf> = fs::read_dir(logs)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| path.extension().is_some_and(|extension| extension == "lock"))
+		.collect();
+	assert!(locks.is_empty(), "{locks:?} left behind");
 }
 
 #[test]

@@ -35,21 +35,15 @@ launchctl bootout gui/$UID/reminder
 
 `bootout` stops and removes the unit.
 
-`kill` reaches only the unit's main process, which is `launchd-run` supervising your command. It
-passes SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGALRM, SIGCONT, SIGINFO and SIGWINCH
-on to all of the unit's processes. Other signals stay with the supervisor, so use `bootout`, not
-`kill SIGKILL`, to force a unit to stop.
-
-SIGTERM means stop however it's sent: anything still running after `ExitTimeOut` is killed (though
-with `AbandonProcessGroup`, only the command itself). A unit still waiting for `--on-active` is
-cancelled by SIGTERM, SIGINT or SIGQUIT and ignores the rest.
+`kill` reaches only the unit's main process, which is your command: nothing else in the unit gets
+the signal, and nothing is killed for ignoring it. While a unit is still waiting for `--on-active`,
+its main process is `launchd-run`, which cancels on SIGTERM, SIGINT or SIGQUIT and ignores the rest.
 
 ## What carries over from systemd-run
 
 - A unit that succeeds is unloaded. A unit that fails stays loaded, so you can inspect it.
   `--collect` removes it too, and `--remain-after-exit` keeps even successful ones.
-- Stopping a unit sends SIGTERM to all its processes, then SIGKILL after `ExitTimeOut`
-  (5 seconds by default, 55 at most). Processes left over when the main one exits get the same.
+- Processes left over when the main one exits get SIGTERM, then SIGKILL.
 - The command doesn't inherit your environment. Pass what it needs with `-E`.
 - The working directory is your home directory (`/` with `--system`) unless you say otherwise.
 - The command is looked up in *your* `PATH`.
@@ -59,15 +53,24 @@ cancelled by SIGTERM, SIGINT or SIGQUIT and ignores the rest.
 - **No cgroups.** A unit is a process group (a terminal session with `--pty`). A process that
   leaves it, such as by calling `setsid(2)`, escapes. There's no way to limit a unit's memory
   or CPU: `-p` takes launchd.plist(5) keys, not systemd properties.
+- **Stopping reaches the command first.** `bootout` sends SIGTERM to the command alone, then
+  SIGKILL after `ExitTimeOut` (5 seconds by default, 60 at most). Once the command has exited,
+  whatever it left behind gets SIGTERM, then SIGKILL after as long again
+  (`-p AbandonProcessGroup=true` leaves it be). systemd by default signals everything at once.
+  `bootout` returns once the command is gone, so some of that may still be going on; `launchd-run`
+  waits for it to finish before using the unit's name again.
+- **No resource figures.** `--wait` reports how the command ended and how long it ran, but not its
+  CPU time or peak memory, which at exit only the command's parent is told.
 - **launchd's defaults apply.** The command's own `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`
   (try `-E PATH`), it can open 256 files (`-p SoftResourceLimits.NumberOfFiles=N`), and its CPU
   and I/O are lightly throttled (`-p ProcessType=Interactive` lifts that).
 - **Privacy protections apply to launchd jobs**, as launchd.plist(5) warns. A unit may be
   refused files that your terminal can read.
 - **No journal.** Output that isn't connected to you goes to a log file.
-- **Signals to an attached `launchd-run` reach the command** with `--pipe` and `--pty`, so
-  Ctrl-C works in a pipeline. With `--wait` alone, Ctrl-C only stops waiting. Before the command
-  has started, a signal cancels it. Signals you had ignored, as with `nohup`, stay ignored.
+- **Signals to an attached `launchd-run` reach the whole unit** with `--pipe` and `--pty`, so
+  Ctrl-C works in a pipeline, and SIGTERM comes with a deadline of `ExitTimeOut`. With `--wait`
+  alone, Ctrl-C only stops waiting. Before the command has started, a signal cancels it. Signals
+  you had ignored, as with `nohup`, stay ignored.
 - **`--pty` input is typing.** Piped input goes through a terminal, so control characters in it
   do what they would if typed. Use `--pipe` to move data.
 - **Exit status** of a command killed by signal N is 128+N, as in a shell.
@@ -80,15 +83,22 @@ Running a unit as another user isn't supported.
 
 ## How it works
 
-The job that launchd starts is `launchd-run` itself, as a supervisor. The client listens on a
-private Unix socket, loads the job with `launchctl bootstrap`, and hands the supervisor the
-command, its environment, and (for `--pipe` and `--pty`) the file descriptors. None of that is
-written to disk. The supervisor runs the command, reports its exit status, kills what it left
-behind, and unloads its own job.
+The job that launchd starts is `launchd-run` itself. The client listens on a private Unix socket,
+loads the job with `launchctl bootstrap`, and hands it the command, its environment, and (for
+`--pipe` and `--pty`) the file descriptors. None of that is written to disk. The job then forks a
+supervisor off to one side and `exec`s your command, so that the command is the process launchd
+started. The supervisor waits for it to exit, reports its status, kills what it left behind, and
+unloads the job.
+
+The command has no `launchd-run` above it because macOS shows less of the network to a process
+with an ad-hoc signed ancestor: as observed on macOS 27.3, `arp -an` and `netstat -anp tcp` then
+list nothing. `launchd-run` is ad-hoc signed unless you sign it yourself. A command that is itself
+ad-hoc signed is restricted however it's started. It also means macOS holds the command
+responsible for its own privacy permissions, not `launchd-run`.
 
 The `-p` keys that are about your command rather than the job, such as `EnvironmentVariables` and
-the resource limits, aren't given to launchd either. The supervisor applies them to the command
-alone, and reports the ones it can't, which launchd would have dropped without a word.
+the resource limits, aren't given to launchd either. They're applied as the command starts, and
+the ones that can't be are reported, where launchd would have dropped them without a word.
 
 This is needed because launchd on its own doesn't report a job's exit to whoever loaded it,
 doesn't connect a job to your terminal, and only sends leftover processes a SIGTERM (as observed

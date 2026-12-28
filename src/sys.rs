@@ -215,10 +215,112 @@ pub fn limit_resources(command: &mut Command, limits: Vec<(c_int, libc::rlimit)>
 pub fn start_session_on_stdin(command: &mut Command) {
 	unsafe {
 		command.pre_exec(|| {
-			check(libc::setsid())?;
+			start_session()?;
 			check(libc::ioctl(0, libc::TIOCSCTTY.into(), 0))?;
 			Ok(())
 		});
+	}
+}
+
+/// Makes sure that we lead a session, as taking a controlling terminal needs.
+///
+/// launchd starts a system job as the leader of one already. It starts other jobs as the
+/// leader of a process group only, which setsid(2) refuses, so we first move to another
+/// group, made for the purpose by a child that does nothing else.
+fn start_session() -> io::Result<()> {
+	let parent = unsafe { libc::getpid() };
+	if unsafe { libc::getsid(0) } == parent {
+		return Ok(());
+	}
+	let child = check(unsafe { libc::fork() })?;
+	if child == 0 {
+		// We're killed in a moment. Leaving if the parent goes first means that we're never
+		// left behind, holding its descriptors.
+		while unsafe { libc::getppid() } == parent {
+			unsafe { libc::usleep(1000) };
+		}
+		unsafe { libc::_exit(0) };
+	}
+	let started = check(unsafe { libc::setpgid(child, child) })
+		.and_then(|_| check(unsafe { libc::setpgid(0, child) }))
+		.and_then(|_| check(unsafe { libc::setsid() }));
+	// Gone without a trace, before we become a command that never asked for a child.
+	unsafe { libc::kill(child, libc::SIGKILL) };
+	let mut status = 0;
+	retry(|| unsafe { libc::waitpid(child, &mut status, 0) })?;
+	started?;
+	Ok(())
+}
+
+/// Leaves our session and process group for new ones of our own. Not for a group leader.
+pub fn new_session() -> io::Result<()> {
+	check(unsafe { libc::setsid() })?;
+	Ok(())
+}
+
+/// Which side of `fork_orphan` this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forked {
+	Original,
+	Orphan,
+}
+
+/// Splits off a process that isn't our child, so that whatever we exec finds no child it
+/// doesn't know about.
+///
+/// Only sound while we have a single thread.
+pub fn fork_orphan() -> io::Result<Forked> {
+	let middle = check(unsafe { libc::fork() })?;
+	if middle == 0 {
+		// Forks the orphan, then gets out of the way, which is what orphans it.
+		match unsafe { libc::fork() } {
+			0 => return Ok(Forked::Orphan),
+			-1 => unsafe { libc::_exit(1) },
+			_ => unsafe { libc::_exit(0) },
+		}
+	}
+	let mut status = 0;
+	retry(|| unsafe { libc::waitpid(middle, &mut status, 0) })?;
+	if status != 0 {
+		return Err(io::Error::other("the second fork failed"));
+	}
+	Ok(Forked::Original)
+}
+
+/// Waits for a process that needn't be our child to exit, and learns how it did.
+#[derive(Debug)]
+pub struct ExitWatch {
+	queue: OwnedFd,
+}
+
+impl ExitWatch {
+	/// Only a process we could kill may be watched this way. That's checked here, once, so
+	/// it can go on to exec something we couldn't, such as a setuid program.
+	pub fn new(pid: pid_t) -> io::Result<Self> {
+		let queue = unsafe { OwnedFd::from_raw_fd(check(libc::kqueue())?) };
+		let change = libc::kevent {
+			ident: pid as libc::uintptr_t,
+			filter: libc::EVFILT_PROC,
+			flags: libc::EV_ADD,
+			fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+			data: 0,
+			udata: ptr::null_mut(),
+		};
+		check(unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, ptr::null_mut(), 0, ptr::null()) })?;
+		Ok(Self { queue })
+	}
+
+	/// Readable once the process has exited.
+	pub fn descriptor(&self) -> RawFd {
+		self.queue.as_raw_fd()
+	}
+
+	/// The process's wait status, if it has exited. Only says so once.
+	pub fn status(&self) -> io::Result<Option<c_int>> {
+		let mut event: libc::kevent = unsafe { mem::zeroed() };
+		let at_once = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+		let count = retry(|| unsafe { libc::kevent(self.queue.as_raw_fd(), ptr::null(), 0, &mut event, 1, &at_once) })?;
+		Ok((count == 1).then_some(event.data as c_int))
 	}
 }
 
@@ -279,11 +381,14 @@ impl Signals {
 	}
 
 	/// Puts the default actions back, returning any signals that arrived in the meantime.
+	/// Signals can be caught anew after this.
 	pub fn release(self) -> Vec<c_int> {
 		for &signal in &self.caught {
 			unsafe { libc::signal(signal, libc::SIG_DFL) };
 		}
-		self.drain()
+		let arrived = self.drain();
+		unsafe { libc::close(SIGNAL_PIPE.swap(-1, Ordering::Relaxed)) };
+		arrived
 	}
 
 	pub fn descriptor(&self) -> RawFd {
@@ -306,6 +411,10 @@ pub fn die_by_signal(signal: c_int) {
 	}
 }
 
+pub fn ignore_signal(signal: c_int) {
+	unsafe { libc::signal(signal, libc::SIG_IGN) };
+}
+
 pub fn send_signal(pid: pid_t, signal: c_int) {
 	if unsafe { libc::kill(pid, signal) } == -1 {
 		let error = io::Error::last_os_error();
@@ -315,13 +424,6 @@ pub fn send_signal(pid: pid_t, signal: c_int) {
 			note!("launchd-run: cannot signal process {pid}: {error}");
 		}
 	}
-}
-
-/// Reaps `pid` if it has exited, returning its wait status.
-pub fn try_wait(pid: pid_t) -> io::Result<Option<c_int>> {
-	let mut status = 0;
-	let reaped = retry(|| unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) })?;
-	Ok((reaped == pid).then_some(status))
 }
 
 /// The processes that make up a unit, as nearly as macOS can tell us without cgroups.
@@ -426,4 +528,37 @@ pub fn receive_with_descriptors(socket: &UnixStream, bytes: &mut [u8]) -> io::Re
 	}
 
 	Ok((read as usize, descriptors))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A launchd job leads a process group, and in the system domain a session too, which
+	/// changes what it takes to give a command a terminal.
+	#[test]
+	fn a_terminal_can_be_taken_from_wherever_a_job_starts() {
+		for start in ["leading nothing", "leading a process group", "leading a session"] {
+			let (_master, its_end) = open_terminal(None, None).unwrap();
+			let mut command = Command::new("/bin/sh");
+			// Only a process with a controlling terminal can open this.
+			command.args(["-c", ": </dev/tty"]).stdin(its_end);
+			match start {
+				"leading a process group" => {
+					command.process_group(0);
+				},
+				"leading a session" => unsafe {
+					command.pre_exec(|| {
+						check(libc::setsid())?;
+						Ok(())
+					});
+				},
+				_ => {},
+			}
+			start_session_on_stdin(&mut command);
+
+			let status = command.status().unwrap_or_else(|e| panic!("{start}: {e}"));
+			assert!(status.success(), "{start}: {status}");
+		}
+	}
 }
