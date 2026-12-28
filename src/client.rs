@@ -100,7 +100,14 @@ pub fn main(cli: Cli) -> Result<ExitCode, String> {
 		.and_then(|mut file| file.write_all(plist.as_bytes()))
 		.map_err(|e| format!("cannot write {}: {e}", plist_path.display()))?;
 
-	launchd::bootstrap(domain, &plist_path)?;
+	if let Err(e) = launchd::bootstrap(domain, &plist_path) {
+		// A Ctrl-C can catch launchctl before it has left our process group, and it's us
+		// that was interrupted then, not the unit that couldn't be loaded.
+		return match signals.drain().first() {
+			Some(&signal) => Ok(cancel(&service, signal)),
+			None => Err(e),
+		};
+	}
 	let accepted = rendezvous.accept(&signals).map_err(|e| {
 		// Don't leave behind a job that nobody is going to talk to.
 		let mut message = format!("launchd loaded {service} but it never connected: {e}");
