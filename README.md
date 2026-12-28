@@ -76,8 +76,7 @@ cancelled by SIGTERM, SIGINT or SIGQUIT and ignores the rest.
   going by the clock it's measured with, but that's untested.
 - **Not supported:** `--scope`, `--shell`, slices, sockets, path units, restarting.
 
-`--system` is written but has never been run as root. Running a unit as another user isn't
-supported.
+Running a unit as another user isn't supported.
 
 ## How it works
 
